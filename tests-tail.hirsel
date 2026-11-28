@@ -13,7 +13,8 @@ fn ivf_demoted_source(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Res
     let mut disk = result.unwrap(store.open(tasks, directory, clock, random, options))
     let ordinal = code.describe(row_ordinal)
     let (points, _, take far) = bind_far(mut disk, Migrate, L2, ordinal, recall_shape())
-    let (take opened, memory_points, _, take memory_far) = open_far(clock, random, L2, ordinal, recall_shape())
+    let (take opened, memory_points, _, take memory_far) = open_far(clock, random, L2, ordinal,
+        recall_shape())
     let mut memory = take opened
     let q = far_query(0)
     let mut seed: List[Step] = list.new()
@@ -40,7 +41,8 @@ fn ivf_demoted_source(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Res
     let Ok(hits) = view found else {
         fail("IVF demoted source: the query over the Cold image refused")
     }
-    if list.len(hits) == 0 || hits[0].key != 10 || (list.len(hits) > 1 && hits[1].score == hits[0].score) {
+    if list.len(hits) == 0 || hits[0].key != 10 || (list.len(hits) > 1 && hits[1].score ==
+        hits[0].score) {
         fail("IVF demoted source: changed key 10 is the unique best hit")
     }
     equal_ivf(found, far_look(memory, memory_far, q, IVF_K, 16))
@@ -52,7 +54,8 @@ fn ivf_demoted_source(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Res
 @test
 fn ivf_merge_page(clock: Clock, random: Random) -> Result[(), store.Error] waits {
     let shape = vector.Shape(dims: 1, clusters: 1, steps: 100000)
-    let (take opened, _, _, take far) = open_far(clock, random, L2, code.describe(row_ordinal), shape)
+    let (take opened, _, _, take far) = open_far(clock, random, L2, code.describe(row_ordinal),
+        shape)
     let mut db = take opened
     vector.check_ivf_merge_page(mut db, far)?
     store.close(take db)

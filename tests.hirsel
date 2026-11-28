@@ -20,12 +20,14 @@ fn row_ordinal(key: u64) -> u64 {
     key
 }
 
-fn open_points(clock: Clock, random: Random, metric: vector.Metric) -> (store.Db, Points, Near) waits {
+fn open_points(clock: Clock, random: Random, metric: vector.Metric) -> (store.Db, Points,
+    Near) waits {
     let mut db = store.memory(clock, random, result.unwrap(store.sized(Memory, 1074790400u64)))
     let mut d = result.unwrap(store.declare(db, Migrate))
     let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
     let mut decl = result.unwrap(store.declare_table(mut d, "points", std.codec.key_u64(), codes))
-    let near = result.unwrap(vector.declare(mut d, mut decl, "near", metric, code.describe(row_code), code.describe(row_ordinal)))
+    let near = result.unwrap(vector.declare(mut d, mut decl, "near", metric, code.describe(
+        row_code), code.describe(row_ordinal)))
     let points = result.unwrap(store.finish(mut d, take decl))
     let _ = result.unwrap(store.seal(mut db, take d))
     (take db, points, take near)
@@ -33,8 +35,10 @@ fn open_points(clock: Clock, random: Random, metric: vector.Metric) -> (store.Db
 
 // Runs the steps and then the query in one transaction, so the query sees
 // the transaction's own writes.
-fn run_query(mut db: store.Db, points: Points, near: Near, take steps: List[Step], q: List[i8], k: u64) -> Found waits {
-    let ran = result.unwrap(store.run(mut db, None, (store.copy_env(points), store.copy_env(near), take steps, store.copy_env(q), k), fn(mut tx, input) -> Result[Found, store.Error] {
+fn run_query(mut db: store.Db, points: Points, near: Near, take steps: List[Step], q: List[i8],
+    k: u64) -> Found waits {
+    let ran = result.unwrap(store.run(mut db, None, (store.copy_env(points), store.copy_env(near),
+        take steps, store.copy_env(q), k), fn(mut tx, input) -> Result[Found, store.Error] {
         for step in input.2 {
             match step {
                 Put(key, c) => store.put(mut tx, input.0, key, clone(c))?,
@@ -53,7 +57,8 @@ fn run_query(mut db: store.Db, points: Points, near: Near, take steps: List[Step
 
 fn look_query(db: store.Db, near: Near, q: List[i8], k: u64) -> Found waits {
     let read_handle = result.unwrap(store.reader(db, 0u64))
-    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(near), store.copy_env(q), k), fn(tx, input) -> Found {
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(
+        near), store.copy_env(q), k), fn(tx, input) -> Found {
         vector.query(tx, input.0, input.1, input.2, Every)
     }))
     match take looked {
@@ -84,7 +89,8 @@ fn model_score(metric: vector.Metric, q: List[i8], c: List[i8]) -> i64 {
     }
 }
 
-fn model_ranking(metric: vector.Metric, model: List[Option[List[i8]]], q: List[i8]) -> List[(u64, i64)] {
+fn model_ranking(metric: vector.Metric, model: List[Option[List[i8]]], q: List[i8]) -> List[(u64,
+    i64)] {
     let mut all: List[(u64, i64)] = list.new()
     for key in 0u64 .. list.len(model) {
         if let Some(c) = view model[key] {
@@ -285,11 +291,13 @@ fn extremes(clock: Clock, random: Random) -> Result[(), ()] waits {
     // 2 * -16256 + 2 * 16384 and 0; L2 is 4 * 255², 0, 2 * 255² and 4 * 128².
     let (take dot_db, dot_points, dot_near) = open_points(clock, random, Dot)
     let mut db = take dot_db
-    expect_keys(run_query(mut db, dot_points, dot_near, clone(steps), q, 9),[2, 3, 4, 1],[65536, 256, 0, -65024])
+    expect_keys(run_query(mut db, dot_points, dot_near, clone(steps), q, 9),[2, 3, 4, 1],[65536,
+        256, 0, -65024])
     result.unwrap(store.close(take db))
     let (take l2_db, l2_points, l2_near) = open_points(clock, random, L2)
     db = take l2_db
-    expect_keys(run_query(mut db, l2_points, l2_near, take steps, q, 4),[2, 4, 3, 1],[0, -65536, -130050, -260100])
+    expect_keys(run_query(mut db, l2_points, l2_near, take steps, q, 4),[2, 4, 3, 1],[0, -65536,
+        -130050, -260100])
     let mut short: List[i8] = list.new()
     list.push(mut short, 1)
     list.push(mut short, 2)
@@ -329,19 +337,23 @@ type Far = vector.Ivf[u64, List[i8]]
 
 type Model = List[Option[List[i8]]]
 
-fn open_far(clock: Clock, random: Random, metric: vector.Metric, ordinal: StaticFn[fn(u64) -> u64], shape: vector.Shape) -> (store.Db, Points, Near, Far) waits {
+fn open_far(clock: Clock, random: Random, metric: vector.Metric, ordinal: StaticFn[fn(u64) -> u64],
+    shape: vector.Shape) -> (store.Db, Points, Near, Far) waits {
     let mut db = store.memory(clock, random, result.unwrap(store.sized(Memory, 1074790400u64)))
     let (points, take near, take far) = bind_far(mut db, Migrate, metric, ordinal, shape)
     (take db, points, take near, take far)
 }
 
-fn bind_far(mut db: store.Db, mode: store.Mode, metric: vector.Metric, ordinal: StaticFn[fn(u64) -> u64], shape: vector.Shape) -> (Points, Near, Far) waits {
+fn bind_far(mut db: store.Db, mode: store.Mode, metric: vector.Metric, ordinal: StaticFn[fn(u64) ->
+    u64], shape: vector.Shape) -> (Points, Near, Far) waits {
     let mut d = result.unwrap(store.declare(db, mode))
     let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
     let mut decl = result.unwrap(store.declare_table(mut d, "points", std.codec.key_u64(), codes))
-    let near = result.unwrap(vector.declare(mut d, mut decl, "near", metric, code.describe(row_code), ordinal))
+    let near = result.unwrap(vector.declare(mut d, mut decl, "near", metric, code.describe(
+        row_code), ordinal))
     let points = result.unwrap(store.finish(mut d, take decl))
-    let far = result.unwrap(vector.declare_ivf(mut d, points, "far", metric, code.describe(row_code), ordinal, shape))
+    let far = result.unwrap(vector.declare_ivf(mut d, points, "far", metric, code.describe(
+        row_code), ordinal, shape))
     let _ = result.unwrap(store.seal(mut db, take d))
     (points, take near, take far)
 }
@@ -357,11 +369,13 @@ fn ivf_layout_version(clock: Clock, random: Random) -> Result[(), ()] waits {
     let mut db = store.memory(clock, random, result.unwrap(store.sized(Memory, 1074790400u64)))
     let mut legacy = result.unwrap(store.declare(db, Migrate))
     let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
-    let old_source = result.unwrap(store.declare_table(mut legacy, "points", std.codec.key_u64(), codes))
+    let old_source = result.unwrap(store.declare_table(mut legacy, "points", std.codec.key_u64(),
+        codes))
     let _ = result.unwrap(store.finish(mut legacy, take old_source))
     let _ = result.unwrap(store.projection(mut legacy, "far"))
     let old_key: std.codec.Key[(u32, u32, u32)] = std.codec.key_of()
-    let blocks = result.unwrap(store.declare_table(mut legacy, "far.blocks", old_key, std.codec.of_unit()))
+    let blocks = result.unwrap(store.declare_table(mut legacy, "far.blocks", old_key,
+        std.codec.of_unit()))
     let _ = result.unwrap(store.finish(mut legacy, take blocks))
     let _ = result.unwrap(store.seal(mut db, take legacy))
     let modes: Inline[store.Mode, 2] =[Open, Migrate]
@@ -369,7 +383,8 @@ fn ivf_layout_version(clock: Clock, random: Random) -> Result[(), ()] waits {
         let mut d = result.unwrap(store.declare(db, mode))
         let source = result.unwrap(store.declare_table(mut d, "points", std.codec.key_u64(), codes))
         let points = result.unwrap(store.finish(mut d, take source))
-        match vector.declare_ivf(mut d, points, "far", L2, code.describe(row_code), code.describe(row_ordinal), recall_shape()) {
+        match vector.declare_ivf(mut d, points, "far", L2, code.describe(row_code), code.describe(
+            row_ordinal), recall_shape()) {
             Error(IvfLayoutMismatch(2)) => (),
             _ => fail("IVF layout 1 should refuse with expected layout 2"),
         }
@@ -378,8 +393,11 @@ fn ivf_layout_version(clock: Clock, random: Random) -> Result[(), ()] waits {
     Ok(())
 }
 
-fn far_run(mut db: store.Db, points: Points, far: Far, take steps: List[Step], q: List[i8], k: u64) -> Found waits {
-    let ran = result.unwrap(store.run(mut db, Some(recall_shape().steps), (store.copy_env(points), store.copy_env(far), take steps, store.copy_env(q), k), fn(mut tx, input) -> Result[Found, store.Error] {
+fn far_run(mut db: store.Db, points: Points, far: Far, take steps: List[Step], q: List[i8],
+    k: u64) -> Found waits {
+    let ran = result.unwrap(store.run(mut db, Some(recall_shape().steps), (store.copy_env(points),
+        store.copy_env(far), take steps, store.copy_env(q), k), fn(mut tx, input) -> Result[Found,
+        store.Error] {
         for step in input.2 {
             match step {
                 Put(key, c) => store.put(mut tx, input.0, key, clone(c))?,
@@ -401,8 +419,10 @@ fn far_look(db: store.Db, far: Far, q: List[i8], k: u64, probes: u32) -> Found w
     far_read(read_handle, store.snapshot(db), None, far, q, k, probes)
 }
 
-fn far_read(reader: store.Reader, s: store.Snapshot, steps: Option[u64], far: Far, q: List[i8], k: u64, probes: u32) -> Found waits {
-    let looked = result.unwrap(store.look(reader, s, steps, (store.copy_env(far), store.copy_env(q), k, probes), fn(tx, input) -> Found {
+fn far_read(reader: store.Reader, s: store.Snapshot, steps: Option[u64], far: Far, q: List[i8],
+    k: u64, probes: u32) -> Found waits {
+    let looked = result.unwrap(store.look(reader, s, steps, (store.copy_env(far), store.copy_env(q),
+        k, probes), fn(tx, input) -> Found {
         vector.query_ivf(tx, input.0, input.1, input.2, input.3, Every)
     }))
     match take looked {
@@ -438,7 +458,8 @@ fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tier
     let mut disk = result.unwrap(store.open(tasks, directory, clock, random, options))
     let ordinal = code.describe(row_ordinal)
     let (points, _, take far) = bind_far(mut disk, Migrate, L2, ordinal, recall_shape())
-    let (take opened, memory_points, _, take memory_far) = open_far(clock, random, L2, ordinal, recall_shape())
+    let (take opened, memory_points, _, take memory_far) = open_far(clock, random, L2, ordinal,
+        recall_shape())
     let mut memory = take opened
     let q = far_query(0)
     let mut seed: List[Step] = list.new()
@@ -479,12 +500,15 @@ fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tier
     let _ = result.unwrap(store.checkpoint(mut disk))
     result.unwrap(store.close(take disk))
     let mut reopened = result.unwrap(store.open(tasks, directory, clock, random, options))
-    let (reopened_points, _, take reopened_far) = bind_far(mut reopened, Open, L2, ordinal, recall_shape())
-    equal_ivf(ivf_disk_result(reopened, reopened_far, q), far_look(memory, memory_far, q, IVF_K, 16))
+    let (reopened_points, _, take reopened_far) = bind_far(mut reopened, Open, L2, ordinal,
+        recall_shape())
+    equal_ivf(ivf_disk_result(reopened, reopened_far, q), far_look(memory, memory_far, q, IVF_K,
+        16))
     let mut staged: List[Step] = list.new()
     list.push(mut staged, Delete(137))
     list.push(mut staged, Put(389, clone(q)))
-    equal_ivf(far_run(mut reopened, reopened_points, reopened_far, clone(staged), q, IVF_K), far_run(mut memory, memory_points, memory_far, take staged, q, IVF_K))
+    equal_ivf(far_run(mut reopened, reopened_points, reopened_far, clone(staged), q, IVF_K),
+        far_run(mut memory, memory_points, memory_far, take staged, q, IVF_K))
     result.unwrap(store.close(take reopened))
     result.unwrap(store.close(take memory))
 }
@@ -509,7 +533,8 @@ fn ivf_tiered_blocks(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Resu
 fn settle(mut db: store.Db, far: Far) -> u64 waits {
     let mut merged = 0u64
     for _ in 0u64 .. 4096 {
-        match store.project_step(mut db, vector.ivf_name(far), store.Limits(rows: 256, byte_limit: 16777216)) {
+        match store.project_step(mut db, vector.ivf_name(far), store.Limits(rows: 256,
+            byte_limit: 16777216)) {
             Ok(Idle) => return merged,
             Ok(Merged(_)) => {
                 merged += 1
@@ -570,7 +595,8 @@ fn far_query(i: u64) -> List[i8] {
 // gives one list, of distinct present rows at their exact scores, in rank
 // order; with `exact`, it is form A's list. Returns how many of its hits
 // score at least form A's k-th score, summed over the queries.
-fn far_state(mut db: store.Db, points: Points, near: Near, far: Far, metric: vector.Metric, model: Model, whole: bool) -> u64 waits {
+fn far_state(mut db: store.Db, points: Points, near: Near, far: Far, metric: vector.Metric,
+    model: Model, whole: bool) -> u64 waits {
     let mut found = 0u64
     for i in 0u64 .. IVF_QUERIES {
         let q = far_query(i)
@@ -600,7 +626,8 @@ fn far_state(mut db: store.Db, points: Points, near: Near, far: Far, metric: vec
             if b[j].score != model_score(metric, q, c) {
                 fail("ivf law: a form B score is not the row's exact score")
             }
-            if j > 0 && (b[j - 1].score < b[j].score || (b[j - 1].score == b[j].score && b[j - 1].key >= b[j].key)) {
+            if j > 0 && (b[j - 1].score < b[j].score || (b[j - 1].score == b[j].score && b[j -
+                1].key >= b[j].key)) {
                 fail("ivf law: form B's hits are out of rank order")
             }
             if b[j].score >= a[list.len(a) - 1].score {
@@ -638,7 +665,8 @@ fn recall_line(found: u64) {
 
 fn ordered_import(clock: Clock, random: Random) waits {
     let shape = vector.Shape(dims: 4, clusters: 2, steps: 1099511627776u64)
-    let (take opened, points, _, far) = open_far(clock, random, L2, code.describe(row_ordinal), shape)
+    let (take opened, points, _, far) = open_far(clock, random, L2, code.describe(row_ordinal),
+        shape)
     let mut db = take opened
     let mut model: Model = list.new()
     let mut steps: List[Step] = list.new()
@@ -675,7 +703,8 @@ fn ordered_import(clock: Clock, random: Random) waits {
 
 fn refinement_sections(clock: Clock, random: Random) waits {
     let shape = vector.Shape(dims: 512, clusters: 32, steps: 1099511627776u64)
-    let (take opened, points, _, far) = open_far(clock, random, L2, code.describe(row_ordinal), shape)
+    let (take opened, points, _, far) = open_far(clock, random, L2, code.describe(row_ordinal),
+        shape)
     let mut db = take opened
     let mut query: List[i8] = list.new()
     let mut opposite: List[i8] = list.new()
@@ -723,7 +752,8 @@ fn ivf_recall(clock: Clock, random: Random) -> Result[(), ()] waits {
     refinement_sections(clock, random)
     let metrics: Inline[vector.Metric, 2] =[L2, Dot]
     for metric in metrics {
-        let (take opened, points, near, far) = open_far(clock, random, metric, code.describe(row_ordinal), recall_shape())
+        let (take opened, points, near, far) = open_far(clock, random, metric, code.describe(
+            row_ordinal), recall_shape())
         let mut db = take opened
         let mut model: Model = list.new()
         for _ in 0u64 .. IVF_ROWS + 64 {
@@ -819,14 +849,20 @@ fn selective() -> std.bitset.BitSet {
     take bits
 }
 
-fn both_queries(tx: store.Tx, near: Near, far: Far, q: List[i8], k: u64, filter: vector.Filter) -> (Both, Both) {
-    let all: Both = (vector.query(tx, near, q, PF_ALL, Every), vector.query_ivf(tx, far, q, PF_ALL, PF_PROBES, Every))
-    let only: Both = (vector.query(tx, near, q, k, filter), vector.query_ivf(tx, far, q, k, PF_PROBES, filter))
+fn both_queries(tx: store.Tx, near: Near, far: Far, q: List[i8], k: u64, filter: vector.Filter) -> (
+    Both, Both) {
+    let all: Both = (vector.query(tx, near, q, PF_ALL, Every), vector.query_ivf(tx, far, q, PF_ALL,
+        PF_PROBES, Every))
+    let only: Both = (vector.query(tx, near, q, k, filter), vector.query_ivf(tx, far, q, k,
+        PF_PROBES, filter))
     (take all, take only)
 }
 
-fn both_run(mut db: store.Db, points: Points, near: Near, far: Far, take steps: List[Step], q: List[i8], k: u64, filter: vector.Filter) -> (Both, Both) waits {
-    let ran = result.unwrap(store.run(mut db, None, (store.copy_env(points), store.copy_env(near), store.copy_env(far), take steps, store.copy_env(q), k, store.copy_env(filter)), fn(mut tx, input) -> Result[(Both, Both), store.Error] {
+fn both_run(mut db: store.Db, points: Points, near: Near, far: Far, take steps: List[Step], q: List[
+    i8], k: u64, filter: vector.Filter) -> (Both, Both) waits {
+    let ran = result.unwrap(store.run(mut db, None, (store.copy_env(points), store.copy_env(near),
+        store.copy_env(far), take steps, store.copy_env(q), k, store.copy_env(filter)), fn(mut tx,
+        input) -> Result[(Both, Both), store.Error] {
         for step in input.3 {
             match step {
                 Put(key, c) => store.put(mut tx, input.0, key, clone(c))?,
@@ -843,9 +879,12 @@ fn both_run(mut db: store.Db, points: Points, near: Near, far: Far, take steps: 
     }
 }
 
-fn both_look(db: store.Db, near: Near, far: Far, q: List[i8], k: u64, filter: vector.Filter) -> (Both, Both) waits {
+fn both_look(db: store.Db, near: Near, far: Far, q: List[i8], k: u64, filter: vector.Filter) -> (
+    Both, Both) waits {
     let read_handle = result.unwrap(store.reader(db, 0u64))
-    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(near), store.copy_env(far), store.copy_env(q), k, store.copy_env(filter)), fn(tx, input) -> (Both, Both) {
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(
+        near), store.copy_env(far), store.copy_env(q), k, store.copy_env(filter)), fn(tx, input) ->
+        (Both, Both) {
         both_queries(tx, input.0, input.1, input.2, input.3, input.4)
     }))
     match take looked {
@@ -890,10 +929,12 @@ fn law_case(take answers: (Both, Both), bits: std.bitset.BitSet, k: u64) -> bool
     }
     let want = without(a, bits, k)
     if !same_hits(hits_or_fail(take only_a), want) {
-        fail("prefilter law: form A's filtered list is not its unfiltered list without the rows outside the filter")
+        fail(
+            "prefilter law: form A's filtered list is not its unfiltered list without the rows outside the filter")
     }
     if !same_hits(hits_or_fail(take only_b), want) {
-        fail("prefilter law: form B's filtered list is not its unfiltered list without the rows outside the filter")
+        fail(
+            "prefilter law: form B's filtered list is not its unfiltered list without the rows outside the filter")
     }
     for i in 0u64 .. list.len(a) {
         if i == k {
@@ -937,7 +978,8 @@ fn prefilter(clock: Clock, random: Random) -> Result[(), ()] waits {
     let metrics: Inline[vector.Metric, 2] =[L2, Dot]
     let mut outside = 0u64
     for metric in metrics {
-        let (take opened, points, near, far) = open_far(clock, random, metric, code.describe(spread), recall_shape())
+        let (take opened, points, near, far) = open_far(clock, random, metric, code.describe(
+            spread), recall_shape())
         let mut db = take opened
         let mut steps: List[Step] = list.new()
         for r in 0u64 .. PF_ROWS {
@@ -966,7 +1008,8 @@ fn prefilter(clock: Clock, random: Random) -> Result[(), ()] waits {
         list.push(mut tail, Put(moved, clone(q)))
         list.push(mut tail, Put(343, clone(q)))
         list.push(mut tail, Put(1, clone(q)))
-        if law_case(both_run(mut db, points, near, far, take tail, q, 10, Only(clone(bits))), bits, 10) {
+        if law_case(both_run(mut db, points, near, far, take tail, q, 10, Only(clone(bits))), bits,
+            10) {
             outside += 1
         }
         outside += pf_state(db, near, far)

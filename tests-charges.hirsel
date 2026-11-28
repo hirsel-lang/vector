@@ -2,7 +2,8 @@
 // The query loop of c1595a59, kept as the step reference: it takes each row
 // through `next_entry`, which copies the code into a List[i8], and scores that.
 // It makes the calls `query` makes before its first step.
-fn copying_query(tx: store.Tx, ix: store.Index[(), u64, List[i8], List[i8]], metric: vector.Metric, q: List[i8], k: u64) -> Found {
+fn copying_query(tx: store.Tx, ix: store.Index[(), u64, List[i8], List[i8]], metric: vector.Metric,
+    q: List[i8], k: u64) -> Found {
     let mut best: List[vector.Hit[u64]] = list.new()
     let mut entries = store.entries(tx, ix, Unbounded, Unbounded) ?=> |e| Store(e)
     if k == 0 {
@@ -35,9 +36,12 @@ fn copying_keep(mut best: List[vector.Hit[u64]], k: u64, take hit: vector.Hit[u6
 }
 
 // One look that runs the copying scan or `vector.query` under `bound steps limit`.
-fn charged(db: store.Db, near: Near, metric: vector.Metric, q: List[i8], k: u64, limit: u64, copying: bool) -> Result[Found, OutOfTime] waits {
+fn charged(db: store.Db, near: Near, metric: vector.Metric, q: List[i8], k: u64, limit: u64,
+    copying: bool) -> Result[Found, OutOfTime] waits {
     let read_handle = result.unwrap(store.reader(db, 0u64))
-    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(near), store.copy_env(metric), store.copy_env(q), k, limit, copying), fn(tx, input) -> Result[Found, OutOfTime] {
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(
+        near), store.copy_env(metric), store.copy_env(q), k, limit, copying), fn(tx, input) ->
+        Result[Found, OutOfTime] {
         let ix = vector.entry_index(input.0)
         if input.5 {
             bound steps input.4 {
@@ -66,7 +70,8 @@ fn same_found(a: Found, b: Found) -> bool {
 
 // The least step limit the copying scan finishes under must also let
 // `vector.query` finish, with the same hits or the same refusal. Returns that answer.
-fn no_more_steps(db: store.Db, near: Near, metric: vector.Metric, q: List[i8], k: u64) -> Found waits {
+fn no_more_steps(db: store.Db, near: Near, metric: vector.Metric, q: List[i8], k: u64) ->
+    Found waits {
     let mut high = 1u64
     while let Error(_) = charged(db, near, metric, q, k, high, true) {
         high *= 2
@@ -118,7 +123,8 @@ fn exact_charges(clock: Clock, random: Random) -> Result[(), ()] waits {
         list.push(mut steps, Put(key, four(k8, -k8, 1, 0)))
     }
     let _ = run_query(mut db, points, near, take steps, q, 0)
-    if hit_count(no_more_steps(db, near, L2, q, 0)) != 0 || hit_count(no_more_steps(db, near, L2, q, 3)) != 3 {
+    if hit_count(no_more_steps(db, near, L2, q, 0)) != 0 || hit_count(no_more_steps(db, near, L2, q,
+        3)) != 3 {
         fail("vector charges: k == 0 must return no hits and k == 3 three")
     }
     let mut short: List[i8] = list.new()

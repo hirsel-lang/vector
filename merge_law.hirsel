@@ -1,7 +1,8 @@
 // The saved successor is itself an input key. Replaying this full page
 // returns the same successor and leaves exactly one vector in the block.
 pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), store.Error] waits {
-    let Committed(_) = store.run(mut db, None, store.copy_env(v), fn(mut tx, env) -> Result[(), store.Error] {
+    let Committed(_) = store.run(mut db, None, store.copy_env(v), fn(mut tx, env) -> Result[(),
+        store.Error] {
         let mut raw: List[i8] = list.new()
         list.push(mut raw, 12i8)
         store.put(mut tx, env.tables.mentions, (1u32, b"a"), Masked)?
@@ -12,12 +13,15 @@ pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), 
         fail("IVF merge seed did not commit")
     }
     for _ in 0u64 .. 2 {
-        let Committed(done) = store.run(mut db, None, store.copy_env(v), fn(mut tx, env) -> Result[(), store.Error] {
+        let Committed(done) = store.run(mut db, None, store.copy_env(v), fn(mut tx, env) -> Result[
+            (), store.Error] {
             let mut inputs: List[u32] = list.new()
             list.push(mut inputs, 1u32)
             list.push(mut inputs, 2u32)
-            let page = store.Merge(inputs: take inputs, into: 3, masks: true, resume: Some(b"a\x00"))
-            if ivf_merge(mut tx, env, page, store.Limits(rows: 1, byte_limit: 4096))? != Some(b"a\x00\x00") {
+            let page = store.Merge(inputs: take inputs, into: 3, masks: true, resume: Some(
+                b"a\x00"))
+            if ivf_merge(mut tx, env, page, store.Limits(rows: 1, byte_limit: 4096))? != Some(
+                b"a\x00\x00") {
                 fail("IVF merge skipped the saved successor")
             }
             if store.fetch(tx, env.tables.fill, (3u32, 0u32))? != Some(1u32) {

@@ -18,12 +18,12 @@ pkg_v1.Package(
             ("tests-charges.hirsel", "tests"),
             ("tests-tail.hirsel", "tests"),
         ],
-        limit: 67108864,
+        root_limit: Some(67108864),
         grants: [Clock, Random, Tasks],
         runs: [
-            ("hirsel.ai/vector@1/tests/ivf_tiered_source", TestRun(limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")])))),
-            ("hirsel.ai/vector@1/tests/ivf_tiered_blocks", TestRun(limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")])))),
-            ("hirsel.ai/vector@1/tests/ivf_demoted_source", TestRun(limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")])))),
+            ("hirsel.ai/vector@1/tests/ivf_tiered_source", TestRun(root_limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")])))),
+            ("hirsel.ai/vector@1/tests/ivf_tiered_blocks", TestRun(root_limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")])))),
+            ("hirsel.ai/vector@1/tests/ivf_demoted_source", TestRun(root_limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")])))),
         ],
     )),
 )

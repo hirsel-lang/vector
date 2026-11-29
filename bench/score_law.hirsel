@@ -1,0 +1,59 @@
+/// bug: Reordering residues or the tail changes cancellation, and L2 sign or zero-norm handling changes score bits.
+/// oracle: An indexed scalar residue/tree reference, plus the IEEE words for negative zero and zero over zero.
+@test
+fn raw_float_scores_follow_residue_order() -> Result[(), String] {
+    let signal: Inline[f32, 19] =[
+        1e20,
+        1.0,
+        -1e20,
+        4.0,
+        -3.0,
+        0.25,
+        8.0,
+        -5.0,
+        1.0,
+        -4.0,
+        2.0,
+        3.0,
+        0.5,
+        -8.0,
+        2.0,
+        1.0,
+        0.125,
+        -1.0,
+        0.5,
+    ]
+    let mut a: List[f32] = list.with_capacity(20)
+    let mut b: List[f32] = list.with_capacity(20)
+    list.push(mut a, 16.0)
+    list.push(mut b, 32.0)
+    for i in 0u64 .. 19 {
+        list.push(mut a, signal[i])
+        list.push(mut b, 1.0)
+    }
+    for exceptional in 0u64 .. 4 {
+        a[4] = match exceptional {
+            0 => signal[3],
+            1 => float.from_bits32(0x80000000),
+            2 => float.from_bits32(0x7f800000),
+            _ => float.from_bits32(0x7fc01234),
+        }
+        for n in 0u64 .. 20 {
+            let x = list.slice(a, 1, n + 1)
+            let y = list.slice(b, 1, n + 1)
+            let metrics: Inline[Metric, 3] =[Dot, L2, Cosine]
+            for metric in metrics {
+                if float.to_bits32(packet(metric, x, y)) != float.to_bits32(scalar(metric, x, y)) {
+                    return Error("raw score differs from the scalar residue reference")
+                }
+            }
+        }
+    }
+    let mut zeros: List[f32] = list.with_capacity(9)
+    list.fill(mut zeros, 9, float.from_bits32(0x80000000))
+    if float.to_bits32(packet(L2, zeros, zeros)) != 0x80000000 || float.to_bits32(packet(Cosine,
+        zeros, zeros)) != 0x7fc00000 {
+        return Error("negative zero L2 or canonical zero-norm cosine")
+    }
+    Ok(())
+}

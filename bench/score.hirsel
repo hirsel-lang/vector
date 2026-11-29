@@ -1,0 +1,64 @@
+pub fn dot_or_l2(a: List[f32], b: List[f32], l2: bool) -> f32 {
+    let n = list.len(a)
+    if list.len(b) != n {
+        fail("float score dimension mismatch")
+    }
+    let mut acc: Simd[f32, 8] = simd.splat(0.0)
+    let mut i = 0u64
+    while n - i >= 8 {
+        let x: Simd[f32, 8] = list.lanes(a, i)
+        let y: Simd[f32, 8] = list.lanes(b, i)
+        let term = if l2 {
+            let d = simd.sub(x, y)
+            simd.mul(d, d)
+        } else {
+            simd.mul(x, y)
+        }
+        acc = simd.add(acc, term)
+        i += 8
+    }
+    let mut sum = simd.sum(acc)
+    while i < n {
+        if l2 {
+            let d = a[i] - b[i]
+            sum += d * d
+        } else {
+            sum += a[i] * b[i]
+        }
+        i += 1
+    }
+    if l2 {
+        -sum
+    } else {
+        sum
+    }
+}
+
+pub fn cosine(a: List[f32], b: List[f32]) -> f32 {
+    let n = list.len(a)
+    if list.len(b) != n {
+        fail("float score dimension mismatch")
+    }
+    let mut ab: Simd[f32, 8] = simd.splat(0.0)
+    let mut aa: Simd[f32, 8] = simd.splat(0.0)
+    let mut bb: Simd[f32, 8] = simd.splat(0.0)
+    let mut i = 0u64
+    while n - i >= 8 {
+        let x: Simd[f32, 8] = list.lanes(a, i)
+        let y: Simd[f32, 8] = list.lanes(b, i)
+        ab = simd.add(ab, simd.mul(x, y))
+        aa = simd.add(aa, simd.mul(x, x))
+        bb = simd.add(bb, simd.mul(y, y))
+        i += 8
+    }
+    let mut xy = simd.sum(ab)
+    let mut xx = simd.sum(aa)
+    let mut yy = simd.sum(bb)
+    while i < n {
+        xy += a[i] * b[i]
+        xx += a[i] * a[i]
+        yy += b[i] * b[i]
+        i += 1
+    }
+    xy / (float.sqrt(xx) * float.sqrt(yy))
+}

@@ -1,0 +1,90 @@
+fn input(n: u64, salt: u64) -> List[f32] {
+    let mut xs: List[f32] = list.with_capacity_aligned(n, 64)
+    for i in 0u64 .. n {
+        let digit: f32 = float.from_int((i * 17 + salt * 13) % 101)
+        list.push(mut xs, (digit - 50.0) * 0.015625)
+    }
+    take xs
+}
+
+fn batch(kernel: fn(score.Metric, List[f32], List[f32]) -> f32, metric: score.Metric, a: List[f32],
+    b: List[f32], n: u64, candidates: u64, reps: u64, offset: u64) -> u32 {
+    let x = list.slice(a, offset, offset + n)
+    let mut checksum = 0u32
+    for i in 0u64 .. reps {
+        let start = (i % candidates) * (n + 1) + offset
+        let y = list.slice(b, start, start + n)
+        checksum = int.wrapping_add(checksum, float.to_bits32(kernel(metric, x, y)))
+    }
+    checksum
+}
+
+pub fn main(argv: Args, clock: Clock, out: Stdout) -> Result[(), WriteError] waits {
+    let operation = option.unwrap(args.get(argv, 0))
+    let metric: score.Metric = if operation == "dot" {
+        Dot
+    } else if operation == "l2" {
+        L2
+    } else if operation == "cosine" {
+        Cosine
+    } else {
+        fail("expected dot, l2 or cosine")
+    }
+    let Some(n_arg) = args.get(argv, 1) else {
+        fail("missing n")
+    }
+    let n: u64 = result.unwrap(int.parse(n_arg))
+    let Some(reps_arg) = args.get(argv, 2) else {
+        fail("missing reps")
+    }
+    let reps: u64 = result.unwrap(int.parse(reps_arg))
+    let Some(candidates_arg) = args.get(argv, 3) else {
+        fail("missing candidates")
+    }
+    let candidates: u64 = result.unwrap(int.parse(candidates_arg))
+    let Some(offset_arg) = args.get(argv, 4) else {
+        fail("missing offset")
+    }
+    let offset: u64 = result.unwrap(int.parse(offset_arg))
+    let mode = option.unwrap(args.get(argv, 5))
+    let a = input(n + offset, 1)
+    let b = input(candidates * (n + 1) + offset, 2)
+    if mode == "verify" {
+        let x = list.slice(a, offset, offset + n)
+        let mut words = string.from("")
+        for j in 0u64 .. candidates {
+            let start = j * (n + 1) + offset
+            let y = list.slice(b, start, start + n)
+            let expected = float.to_bits32(score.scalar(metric, x, y))
+            let actual = float.to_bits32(score.packet(metric, x, y))
+            if actual != expected {
+                fail("float score bit mismatch")
+            }
+            string.push_u64(mut words, int.widen(expected))
+            string.push(mut words, " ")
+            string.push_u64(mut words, int.widen(actual))
+            string.push(mut words, "\n")
+        }
+        return stdout.write(out, words)
+    }
+    let kernel: fn(score.Metric, List[f32], List[f32]) -> f32 = if mode == "simd" {
+        score.packet
+    } else if mode == "scalar" {
+        score.scalar
+    } else {
+        fail("expected verify, simd or scalar")
+    }
+    let warm = batch(kernel, metric, a, b, n, candidates, reps, offset)
+    let start = host.mono_ns(clock)
+    let sum = batch(kernel, metric, a, b, n, candidates, reps, offset)
+    let elapsed = host.mono_ns(clock) - start
+    if warm != sum {
+        fail("float score checksum changed")
+    }
+    let mut line = string.from("")
+    string.push_u64(mut line, elapsed)
+    string.push(mut line, " ")
+    string.push_u64(mut line, int.widen(sum))
+    string.push(mut line, "\n")
+    stdout.write(out, line)
+}

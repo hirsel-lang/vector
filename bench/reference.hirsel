@@ -1,0 +1,72 @@
+pub type Metric = Dot | L2 | Cosine
+
+fn tree(x: Inline[f32, 8]) -> f32 {
+    ((x[0] + x[1]) + (x[2] + x[3])) + ((x[4] + x[5]) + (x[6] + x[7]))
+}
+
+pub fn scalar(metric: Metric, a: List[f32], b: List[f32]) -> f32 {
+    let n = list.len(a)
+    if list.len(b) != n {
+        fail("float score dimension mismatch")
+    }
+    let mut ab: Inline[f32, 8] =[0.0; 8]
+    let mut aa: Inline[f32, 8] =[0.0; 8]
+    let mut bb: Inline[f32, 8] =[0.0; 8]
+    let bulk = n - n % 8
+    let l2 = match metric {
+        L2 => true,
+        _ => false
+    }
+    let with_norms = match metric {
+        Cosine => true,
+        _ => false
+    }
+    let mut i = 0u64
+    while i < bulk {
+        for lane in 0u64 .. 8 {
+            let x = a[i + lane]
+            let y = b[i + lane]
+            if l2 {
+                let d = x - y
+                ab[lane] += d * d
+            } else {
+                ab[lane] += x * y
+            }
+            if with_norms {
+                aa[lane] += x * x
+                bb[lane] += y * y
+            }
+        }
+        i += 8
+    }
+    let mut xy = tree(ab)
+    let mut xx = tree(aa)
+    let mut yy = tree(bb)
+    for j in bulk .. n {
+        let x = a[j]
+        let y = b[j]
+        if l2 {
+            let d = x - y
+            xy += d * d
+        } else {
+            xy += x * y
+        }
+        if with_norms {
+            xx += x * x
+            yy += y * y
+        }
+    }
+    match metric {
+        Dot => xy,
+        L2 => -xy,
+        Cosine => xy / (float.sqrt(xx) * float.sqrt(yy)),
+    }
+}
+
+pub fn packet(metric: Metric, a: List[f32], b: List[f32]) -> f32 {
+    match metric {
+        Dot => dot_or_l2(a, b, false),
+        L2 => dot_or_l2(a, b, true),
+        Cosine => cosine(a, b),
+    }
+}

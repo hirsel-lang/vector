@@ -9,7 +9,8 @@ pkg_v1.Package(
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("store", Path(package: "store", major: 1, path: "../store", authority: [Dir, Clock, Random, Tasks])),
+        ("store", Path(package: "store", major: 1, path: "../store", authority: [Dir, Clock, Random,
+            Tasks])),
     ],
     tests: Some(Tests(
         sources: [
@@ -17,13 +18,19 @@ pkg_v1.Package(
             ("tests.hirsel", "tests"),
             ("tests-charges.hirsel", "tests"),
             ("tests-tail.hirsel", "tests"),
+            ("bench/score.hirsel", "raw_score"),
+            ("bench/reference.hirsel", "raw_score"),
+            ("bench/score_law.hirsel", "raw_score"),
         ],
         root_limit: Some(67108864),
         grants: [Clock, Random, Tasks],
         runs: [
-            ("hirsel.ai/vector@1/tests/ivf_tiered_source", TestRun(root_limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")])))),
-            ("hirsel.ai/vector@1/tests/ivf_tiered_blocks", TestRun(root_limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")])))),
-            ("hirsel.ai/vector@1/tests/ivf_demoted_source", TestRun(root_limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")])))),
+            ("hirsel.ai/vector@1/tests/ivf_tiered_source", TestRun(root_limit: Some(268435456),
+                grant_change: Some(ReplaceDirs([Dir(".")])))),
+            ("hirsel.ai/vector@1/tests/ivf_tiered_blocks", TestRun(root_limit: Some(268435456),
+                grant_change: Some(ReplaceDirs([Dir(".")])))),
+            ("hirsel.ai/vector@1/tests/ivf_demoted_source", TestRun(root_limit: Some(268435456),
+                grant_change: Some(ReplaceDirs([Dir(".")])))),
         ],
     )),
 )

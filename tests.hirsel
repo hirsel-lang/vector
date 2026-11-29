@@ -22,7 +22,8 @@ fn row_ordinal(key: u64) -> u64 {
 
 fn open_points(clock: Clock, random: Random, metric: vector.Metric) -> (store.Db, Points,
     Near) waits {
-    let mut db = store.memory(clock, random, result.unwrap(store.sized(Memory, 1074790400u64)))
+    let mut db = result.unwrap(store.memory(clock, random, store.writer_opening(Memory,
+        1074790400u64, store.default_settings())))
     let mut d = result.unwrap(store.declare(db, Migrate))
     let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
     let mut decl = result.unwrap(store.declare_table(mut d, "points", std.codec.key_u64(), codes))
@@ -339,7 +340,8 @@ type Model = List[Option[List[i8]]]
 
 fn open_far(clock: Clock, random: Random, metric: vector.Metric, ordinal: StaticFn[fn(u64) -> u64],
     shape: vector.Shape) -> (store.Db, Points, Near, Far) waits {
-    let mut db = store.memory(clock, random, result.unwrap(store.sized(Memory, 1074790400u64)))
+    let mut db = result.unwrap(store.memory(clock, random, store.writer_opening(Memory,
+        1074790400u64, store.default_settings())))
     let (points, take near, take far) = bind_far(mut db, Migrate, metric, ordinal, shape)
     (take db, points, take near, take far)
 }
@@ -366,7 +368,8 @@ fn recall_shape() -> vector.Shape {
 /// oracle: layout 1's three-component block key refuses as layout 2 in both declaration modes.
 @test
 fn ivf_layout_version(clock: Clock, random: Random) -> Result[(), ()] waits {
-    let mut db = store.memory(clock, random, result.unwrap(store.sized(Memory, 1074790400u64)))
+    let mut db = result.unwrap(store.memory(clock, random, store.writer_opening(Memory,
+        1074790400u64, store.default_settings())))
     let mut legacy = result.unwrap(store.declare(db, Migrate))
     let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
     let old_source = result.unwrap(store.declare_table(mut legacy, "points", std.codec.key_u64(),
@@ -452,9 +455,9 @@ fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tier
     let mut name = string.with_capacity(64)
     string.push(mut name, "ivf-residency-")
     let directory = result.unwrap(host.mkdtemp(d, mut name))
-    let mut overrides = store.derived_sizes()
+    let mut overrides = store.default_settings()
     overrides.resident_limit = Some(300000000)
-    let options = result.unwrap(store.sized_with(Directory, 2147483648, overrides))
+    let options = store.writer_opening(Directory, 2147483648, overrides)
     let mut disk = result.unwrap(store.open(tasks, directory, clock, random, options))
     let ordinal = code.describe(row_ordinal)
     let (points, _, take far) = bind_far(mut disk, Migrate, L2, ordinal, recall_shape())

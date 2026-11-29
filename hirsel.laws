@@ -1,11 +1,11 @@
 hirsel.laws 1
-hirsel.ai/vector@1/tests/exact_charges src=627bd045b08bffc6 sig=d982b1255a100c7c run=b1818af2b24835d3 bug=bec4706c04aaf412 oracle=a60c4f805aa43718 rows=pending
-hirsel.ai/vector@1/tests/exact_top_k src=241969e1fd8a1556 sig=618fe1f8671a488a run=b1818af2b24835d3 bug=8a267a043582b1eb oracle=bad99df420b769cb rows=pending
-hirsel.ai/vector@1/tests/extremes src=08fa97d6c2855d5c sig=61a57c76c4ef16ac run=b1818af2b24835d3 bug=23f308d3853b54a8 oracle=942efce730b65f50 rows=pending
-hirsel.ai/vector@1/tests/ivf_demoted_source src=fa067f8f16177e6e sig=9852fc7e64686ae4 run=0fbf0f9c200aa0aa bug=5d1cedecf5d8f2a5 oracle=3f79b6be7081ad31 rows=pending
-hirsel.ai/vector@1/tests/ivf_layout_version src=9c842f6085bf7ddd sig=413ad54de14f4f62 run=b1818af2b24835d3 bug=fc2cbc736cb389f3 oracle=d20f0c9acf2ca886 rows=pending
-hirsel.ai/vector@1/tests/ivf_merge_page src=a1802554b37c91da sig=749fb04eb88ce713 run=b1818af2b24835d3 bug=- oracle=- rows=pending
-hirsel.ai/vector@1/tests/ivf_recall src=b2592909cdc0ded7 sig=789f222de9e6061e run=b1818af2b24835d3 bug=af7d673187ab27c8 oracle=d65554b07e0e965a rows=pending
-hirsel.ai/vector@1/tests/ivf_tiered_blocks src=5640b468557e4121 sig=424bb4219e329585 run=0fbf0f9c200aa0aa bug=061ea883d85015a3 oracle=3d9e06a56fdb1099 rows=pending
-hirsel.ai/vector@1/tests/ivf_tiered_source src=443575f444935486 sig=424bb4219e329585 run=0fbf0f9c200aa0aa bug=b5a7842ed535d167 oracle=0239a9897f80fa7b rows=pending
-hirsel.ai/vector@1/tests/prefilter src=452d9830dc493493 sig=33177d2a1bc9111d run=b1818af2b24835d3 bug=b67c20d33c1394f8 oracle=ea7d41976400dacd rows=pending
+hirsel.ai/vector@1/tests/exact_charges src=b1cc4b34d9aac3aa sig=cf7d9e540ed5836e run=b1818af2b24835d3 bug=bec4706c04aaf412 oracle=a60c4f805aa43718 rows=pending
+hirsel.ai/vector@1/tests/exact_top_k src=ff92efd36d613e36 sig=758eb457df3d4f67 run=b1818af2b24835d3 bug=8a267a043582b1eb oracle=bad99df420b769cb rows=pending
+hirsel.ai/vector@1/tests/extremes src=8ab9120dfa964f66 sig=0e2a5cbb64c4f1de run=b1818af2b24835d3 bug=23f308d3853b54a8 oracle=942efce730b65f50 rows=pending
+hirsel.ai/vector@1/tests/ivf_demoted_source src=e5cc270372bec23b sig=c26cb50e50c2e8c0 run=0fbf0f9c200aa0aa bug=5d1cedecf5d8f2a5 oracle=3f79b6be7081ad31 rows=pending
+hirsel.ai/vector@1/tests/ivf_layout_version src=fffe8a740878c40a sig=c12d5905c7428c93 run=b1818af2b24835d3 bug=fc2cbc736cb389f3 oracle=d20f0c9acf2ca886 rows=pending
+hirsel.ai/vector@1/tests/ivf_merge_page src=ffeb063a19224576 sig=a8178fb6c490496d run=b1818af2b24835d3 bug=- oracle=- rows=pending
+hirsel.ai/vector@1/tests/ivf_recall src=4991302744386c94 sig=25547bc0ddd43ac5 run=b1818af2b24835d3 bug=af7d673187ab27c8 oracle=d65554b07e0e965a rows=pending
+hirsel.ai/vector@1/tests/ivf_tiered_blocks src=5271c47ce3250420 sig=c31c0cd1dc4bd722 run=0fbf0f9c200aa0aa bug=061ea883d85015a3 oracle=3d9e06a56fdb1099 rows=pending
+hirsel.ai/vector@1/tests/ivf_tiered_source src=f554306957295631 sig=c31c0cd1dc4bd722 run=0fbf0f9c200aa0aa bug=b5a7842ed535d167 oracle=0239a9897f80fa7b rows=pending
+hirsel.ai/vector@1/tests/prefilter src=d13a46c0c1db3444 sig=0c1914d763223513 run=b1818af2b24835d3 bug=b67c20d33c1394f8 oracle=ea7d41976400dacd rows=pending

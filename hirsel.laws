@@ -1,6 +1,6 @@
 hirsel.laws 1
 hirsel.ai/vector@1/raw_score/raw_float_scores_follow_residue_order src=c063c6bae47f911e sig=694d15547a2fb94c run=c2c0c6612d4cbb79 bug=38a196b0b7cb8e5a oracle=7c54eaeafac53cff rows=pending
-hirsel.ai/vector@1/tests/exact_charges src=b1cc4b34d9aac3aa sig=d82dc74e3a0ffa90 run=b1818af2b24835d3 bug=bec4706c04aaf412 oracle=a60c4f805aa43718 rows=pending
+hirsel.ai/vector@1/tests/exact_charges src=b1cc4b34d9aac3aa sig=80905c36f5cf469f run=b1818af2b24835d3 bug=bec4706c04aaf412 oracle=a60c4f805aa43718 rows=pending
 hirsel.ai/vector@1/tests/exact_top_k src=ff92efd36d613e36 sig=f3cdec7e84ec48e9 run=b1818af2b24835d3 bug=8a267a043582b1eb oracle=bad99df420b769cb rows=pending
 hirsel.ai/vector@1/tests/extremes src=8ab9120dfa964f66 sig=f1c47ee38d16245f run=b1818af2b24835d3 bug=23f308d3853b54a8 oracle=942efce730b65f50 rows=pending
 hirsel.ai/vector@1/tests/ivf_demoted_source src=e5cc270372bec23b sig=041192a28228468b run=0fbf0f9c200aa0aa bug=5d1cedecf5d8f2a5 oracle=3f79b6be7081ad31 rows=pending
@@ -9,4 +9,4 @@ hirsel.ai/vector@1/tests/ivf_merge_page src=ffeb063a19224576 sig=4a3c27a8fe5c1e8
 hirsel.ai/vector@1/tests/ivf_recall src=4991302744386c94 sig=42bfba060c727e76 run=b1818af2b24835d3 bug=af7d673187ab27c8 oracle=d65554b07e0e965a rows=pending
 hirsel.ai/vector@1/tests/ivf_tiered_blocks src=5271c47ce3250420 sig=726ecffcd75c027c run=0fbf0f9c200aa0aa bug=061ea883d85015a3 oracle=3d9e06a56fdb1099 rows=pending
 hirsel.ai/vector@1/tests/ivf_tiered_source src=f554306957295631 sig=726ecffcd75c027c run=0fbf0f9c200aa0aa bug=b5a7842ed535d167 oracle=0239a9897f80fa7b rows=pending
-hirsel.ai/vector@1/tests/prefilter src=d13a46c0c1db3444 sig=c0ae5923057e1ba6 run=b1818af2b24835d3 bug=b67c20d33c1394f8 oracle=ea7d41976400dacd rows=pending
+hirsel.ai/vector@1/tests/prefilter src=d13a46c0c1db3444 sig=5c6ed8b666b786cb run=b1818af2b24835d3 bug=b67c20d33c1394f8 oracle=ea7d41976400dacd rows=pending

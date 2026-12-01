@@ -568,7 +568,7 @@ fn generation_lineage[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32) -> 
 
 fn key_bytes[K, V](v: Ivf[K, V], key: K) -> Bytes {
     let mut out: Bytes = list.new()
-    std.codec.encode_key(store.key_codec(v.source), key, mut out)
+    std.codec.encode_key(store.key_codec(v.source), mut out, key)
     take out
 }
 

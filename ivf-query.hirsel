@@ -206,10 +206,11 @@ fn probe_of(metric: Metric, q: List[i8], centroid: List[i8], at: u64, dims: u64,
     }, norm: float.sqrt(to_f64(d2)))
 }
 
-// The clusters of one lineage nearest the query, best first, at most
-// `probes` of them: by inner product for Dot, by distance for L2.
-fn nearest_clusters(metric: Metric, t: Trained, dims: u64, q: List[i8], probes: u64) -> List[u64] {
-    let mut ranked: List[(i64, u64)] = list.with_capacity(t.clusters)
+// Each centroid of one lineage scored against the query, in cluster order:
+// by inner product for Dot, by negated squared distance for L2. A larger
+// score is nearer.
+fn cluster_scores(metric: Metric, t: Trained, dims: u64, q: List[i8]) -> List[i64] {
+    let mut out: List[i64] = list.with_capacity(t.clusters)
     for c in 0u64 .. t.clusters {
         let mut s = 0i64
         for j in 0u64 .. dims {
@@ -224,28 +225,50 @@ fn nearest_clusters(metric: Metric, t: Trained, dims: u64, q: List[i8], probes: 
                 },
             }
         }
-        list.push(mut ranked, (s, c))
+        list.push(mut out, s)
     }
-    std.list.sort(mut ranked, fn(a, b) -> Order {
-        if a.0 > b.0 {
+    take out
+}
+
+// One non-empty cluster of one generation, as the global ranking orders
+// it: its centroid's score, the generation's plan and the cluster.
+type Pair {
+    score: i64,
+    plan: u64,
+    cluster: u64
+}
+
+// Every published generation's non-empty clusters, best first: score
+// descending, then the older generation, then the lower cluster.
+fn ranked_pairs(plans: List[GenPlan], lineals: List[Lineal]) -> List[Pair] {
+    let mut out: List[Pair] = list.new()
+    for p in 0u64 .. list.len(plans) {
+        let scores = view lineals[plans[p].lineage].scores
+        for c in 0u64 .. list.len(plans[p].fills) {
+            if plans[p].fills[c] != 0 {
+                list.push(mut out, Pair(score: scores[c], plan: p, cluster: c))
+            }
+        }
+    }
+    std.list.sort(mut out, fn(a, b) -> Order {
+        if a.score > b.score {
             Less
-        } else if a.0 < b.0 {
+        } else if a.score < b.score {
             Greater
-        } else if a.1 < b.1 {
+        } else if a.plan != b.plan {
+            if a.plan < b.plan {
+                Less
+            } else {
+                Greater
+            }
+        } else if a.cluster < b.cluster {
             Less
-        } else if a.1 > b.1 {
+        } else if a.cluster > b.cluster {
             Greater
         } else {
             Equal
         }
     })
-    let mut out: List[u64] = list.new()
-    for r in ranked {
-        if list.len(out) == probes {
-            break
-        }
-        list.push(mut out, r.1)
-    }
     take out
 }
 
@@ -269,13 +292,21 @@ fn shadowed[K, V](tx: store.Tx, v: Ivf[K, V], ids: List[u32], from: u64, key: By
     Ok(false)
 }
 
-// One published generation as a query plans it: its lineage, and each of
-// its clusters' row count.
+// A lineage some published generation encodes under, read and scored
+// against the query once however many generations share it.
+type Lineal {
+    id: Option[u32],
+    trained: Trained,
+    scores: List[i64]
+}
+
+// One published generation as a query plans it: its position among the
+// projection's generations, its lineage's position in the query's list of
+// lineages, and each of its clusters' row count.
 type GenPlan {
     id: u32,
     at: u64,
-    lineage: Option[u32],
-    trained: Trained,
+    lineage: u64,
     fills: List[u32],
     rows: u64
 }
@@ -303,38 +334,30 @@ fn widening(rows: u64, passing: u64) -> u64 {
 
 // Whether an exact scan of the source reads no more bytes than probing the
 // generations for a filter that sets `passing` bits (README "Filtered
-// plans").
-fn exact_is_cheaper(plans: List[GenPlan], dims: u64, padded: u64, k: u64, probes: u64,
+// plans"). The probe budget is global: `wide` of the `clusters` non-empty
+// clusters across all generations.
+fn exact_is_cheaper(rows: u64, clusters: u64, dims: u64, padded: u64, k: u64, probes: u64,
     passing: u64) -> bool {
-    let mut rows = 0u64
-    for g in plans {
-        rows += g.rows
-    }
-    if rows == 0 {
+    if rows == 0 || clusters == 0 {
         return false
     }
     let allowed = order.min(passing, rows)
-    let wide = probes * widening(rows, passing)
-    let mut scanned = 0u64
-    for g in plans {
-        if g.trained.clusters == 0 {
-            continue
-        }
-        let budget = order.min(g.trained.clusters, wide)
-        let by_probes = ceil_div(g.rows * budget, g.trained.clusters)
-        let by_hits = ceil_div(g.rows * k, allowed)
-        scanned += order.min(g.rows, order.max(by_probes, by_hits))
-    }
+    let budget = order.min(clusters, probes * widening(rows, passing))
+    let by_probes = ceil_div(rows * budget, clusters)
+    let by_hits = ceil_div(rows * k, allowed)
+    let scanned = order.min(rows, order.max(by_probes, by_hits))
     let probe = scanned * slot_bytes(padded) + order.min(RERANK * k, allowed) * row_bytes(dims)
     rows * row_bytes(dims) <= probe
 }
 
 // The `k` rows nearest `q` among the rows `tx` sees, nearest first, with
 // exact scores; equal scores rank in increasing primary key order, as in
-// form A. Each generation is read over the clusters of its lineage nearest
-// `q`, best first: at least `probes` of them, `probes` widened by a filter's
+// form A. One probe budget covers every published generation: each
+// distinct lineage's centroids are scored against `q` once, the non-empty
+// (generation, cluster) pairs are ranked together, best first, and the
+// query reads at least `probes` of them, `probes` widened by a filter's
 // selectivity, and past those until `k` allowed rows are found or the
-// clusters run out. The tail's rows are scored exactly. A candidate's 1-bit
+// pairs run out. The tail's rows are scored exactly. A candidate's 1-bit
 // upper bound prunes it against the 10 * k best extended estimates; each
 // probed cluster fetches the refinement sections of its kept slots in one
 // fetch_many, and the 10 * k best are reranked exactly from their rows
@@ -391,38 +414,53 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
     for held in projection.generations {
         list.push(mut ids, held.id)
     }
+    let mut lineals: List[Lineal] = list.new()
     let mut plans: List[GenPlan] = list.new()
+    let mut indexed = 0u64
+    let mut clusters = 0u64
     for gi in 0u64 .. list.len(ids) {
         let generation = ids[gi]
         let Some(meta) = store.fetch(tx, v.tables.gens, generation) ?=> |e| Store(e) else {
             continue
         }
-        let t = lineage_of(tx, v, meta.lineage) ?=> |e| Store(e)
-        let mut fills: List[u32] = list.with_capacity(t.clusters)
-        for _ in 0u64 .. t.clusters {
+        let mut of = list.len(lineals)
+        for j in 0u64 .. list.len(lineals) {
+            if lineals[j].id == meta.lineage {
+                of = j
+                break
+            }
+        }
+        if of == list.len(lineals) {
+            let t = lineage_of(tx, v, meta.lineage) ?=> |e| Store(e)
+            let scores = cluster_scores(v.metric, t, v.dims, q)
+            list.push(mut lineals, Lineal(id: meta.lineage, trained: take t, scores: take scores))
+        }
+        let count = lineals[of].trained.clusters
+        let mut fills: List[u32] = list.with_capacity(count)
+        for _ in 0u64 .. count {
             list.push(mut fills, 0u32)
         }
         let mut rows = 0u64
-        let end: u32 = int.narrow(t.clusters)
+        let end: u32 = int.narrow(count)
         let mut cursor = store.range(tx, v.tables.fill, Included((generation, 0u32)), Excluded((
             generation, end))) ?=> |e| Store(e)
         while let Some((key, filled)) = (store.next_in(tx, mut cursor) ?=> |e| Store(e)) {
             let c: u64 = int.widen(key.1)
             fills[c] = filled
             rows += int.widen(filled)
+            if filled != 0 {
+                clusters += 1
+            }
         }
-        list.push(mut plans, GenPlan(id: generation, at: gi, lineage: meta.lineage, trained: take t,
-            fills: take fills, rows: rows))
+        indexed += rows
+        list.push(mut plans, GenPlan(id: generation, at: gi, lineage: of, fills: take fills,
+            rows: rows))
     }
     let asked: u64 = int.widen(probes)
     let mut wide = asked
     if let Some(p) = passing {
-        if exact_is_cheaper(plans, v.dims, v.padded, k, asked, p) {
+        if exact_is_cheaper(indexed, clusters, v.dims, v.padded, k, asked, p) {
             return exact_scan(tx, v, q, k, filter)
-        }
-        let mut indexed = 0u64
-        for g in plans {
-            indexed += g.rows
         }
         if indexed > 0 {
             wide = asked * widening(indexed, p)
@@ -445,123 +483,121 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
         Dot => 1.0f64,
         L2 => 2.0f64,
     }
-    for plan in plans {
+    // One budget across every generation: the non-empty (generation,
+    // cluster) pairs ranked together, best first. A cluster counts toward
+    // the budget once it yields an allowed, unmasked slot, or is read
+    // against a full candidate list. Past the budget, probe outward only
+    // while fewer than k allowed rows are found.
+    let ranked = ranked_pairs(plans, lineals)
+    let mut counted = 0u64
+    for pair in ranked {
+        if counted >= wide && list.len(cands) + list.len(best) >= k {
+            break
+        }
+        let plan = view plans[pair.plan]
+        let lineal = view lineals[plan.lineage]
         let generation = plan.id
         let gi = plan.at
-        let ranked = nearest_clusters(v.metric, plan.trained, v.dims, q, plan.trained.clusters)
-        // A cluster counts toward the budget once it yields an allowed,
-        // unmasked slot, or is read against a full candidate list. Past
-        // the budget, probe outward only while fewer than k allowed rows
-        // are found.
-        let mut counted = 0u64
-        for nth in 0u64 .. list.len(ranked) {
-            if counted >= wide && list.len(cands) + list.len(best) >= k {
-                break
+        let cluster = pair.cluster
+        let c32: u32 = int.narrow(cluster)
+        let filled = plan.fills[cluster]
+        let rotated_c = match lineal.id {
+            Some(lineage) => match store.fetch(tx, v.tables.rotated, (lineage, c32)) ?=> |e| Store(
+                e) {
+                Some(take found) => take found,
+                None => return Error(Store(MigrationFault)),
+            },
+            None => clone(zero),
+        }
+        let probe = probe_of(v.metric, q, lineal.trained.centroids, cluster * v.dims, v.dims,
+            rotated_q, rotated_c, v.padded)
+        let block_count = (filled + 31) / 32
+        // The 1-bit pass reads only the sign planes. A slot that its
+        // bound, the filter, the tail or a newer generation rules out
+        // never reads its refinement section.
+        let mut kept: List[Kept] = list.new()
+        let mut sections: List[RefineKey] = list.new()
+        let mut lengths: List[u64] = list.new()
+        let mut blocks = store.range(tx, v.tables.scan, Included((generation, c32, 0u32)), Excluded(
+            (generation, c32, block_count))) ?=> |e| Store(e)
+        for blk in 0u32 .. block_count {
+            let Some((block_key, take block)) = (store.next_in(tx, mut blocks) ?=> |e| Store(
+                e)) else {
+                return Error(Store(MigrationFault))
             }
-            let cluster = ranked[nth]
-            let c32: u32 = int.narrow(cluster)
-            let filled = plan.fills[cluster]
-            if filled == 0 {
-                continue
+            if block_key != (generation, c32, blk) {
+                return Error(Store(MigrationFault))
             }
-            let rotated_c = match plan.lineage {
-                Some(lineage) => match store.fetch(tx, v.tables.rotated, (lineage,
-                    c32)) ?=> |e| Store(e) {
-                    Some(take found) => take found,
-                    None => return Error(Store(MigrationFault)),
-                },
-                None => clone(zero),
-            }
-            let probe = probe_of(v.metric, q, plan.trained.centroids, cluster * v.dims, v.dims,
-                rotated_q, rotated_c, v.padded)
-            let block_count = (filled + 31) / 32
-            // The 1-bit pass reads only the sign planes. A slot that its
-            // bound, the filter, the tail or a newer generation rules out
-            // never reads its refinement section.
-            let mut kept: List[Kept] = list.new()
-            let mut sections: List[RefineKey] = list.new()
-            let mut lengths: List[u64] = list.new()
-            let mut blocks = store.range(tx, v.tables.scan, Included((generation, c32, 0u32)),
-                Excluded((generation, c32, block_count))) ?=> |e| Store(e)
-            for blk in 0u32 .. block_count {
-                let Some((block_key, take block)) = (store.next_in(tx, mut blocks) ?=> |e| Store(
-                    e)) else {
-                    return Error(Store(MigrationFault))
-                }
-                if block_key != (generation, c32, blk) {
-                    return Error(Store(MigrationFault))
-                }
-                list.truncate(mut lanes, 0)
-                scan_block(block.signs, probe.luts, pairs, mut lanes)
-                let count = list.len(block.keys)
-                for slot in 0u64 .. count {
-                    let acc: u64 = int.widen(lanes[(slot % 2) * 16 + slot / 2])
-                    let pop: u64 = int.widen(block.pop[slot])
-                    let signed = 2.0 * probe.lo * to_f64(int.narrow(pop)) + 2.0 * probe.delta *
-                        to_f64(int.narrow(acc)) - probe.total
-                    let upper = probe.centre + block.base[slot] + m * (block.f[slot] * signed +
-                        block.g[slot] * probe.norm)
-                    if list.len(best) == r && !float.gt(upper, best[r - 1].est) {
-                        continue
-                    }
-                    let key = view block.keys[slot]
-                    if !allowed_bytes(v, filter, key)? {
-                        continue
-                    }
-                    if holds(changed, key) || (shadowed(tx, v, ids, gi, key) ?=> |e| Store(e)) {
-                        continue
-                    }
-                    let part = slot / section_slots
-                    let section_key: RefineKey = (generation, c32, blk, int.narrow(part))
-                    let n = list.len(sections)
-                    if n == 0 || sections[n - 1] != section_key {
-                        let first = part * section_slots
-                        list.push(mut sections, section_key)
-                        list.push(mut lengths, (order.min(first + section_slots, count) - first) *
-                            record_bytes)
-                    }
-                    list.push(mut kept, Kept(key: clone(key), section: list.len(sections) - 1,
-                        at: (slot % section_slots) * record_bytes, upper: upper,
-                        base: block.base[slot]))
-                }
-            }
-            if list.len(kept) == 0 {
-                if list.len(best) == r {
-                    counted += 1
-                }
-                continue
-            }
-            counted += 1
-            let codes = store.fetch_many(tx, v.tables.refine, sections) ?=> |e| Store(e)
-            for i in 0u64 .. list.len(sections) {
-                let ok = match view codes[i] {
-                    Some(section) => list.len(section) == lengths[i],
-                    None => false,
-                }
-                if !ok {
-                    return Error(Store(MigrationFault))
-                }
-            }
-            for c in kept {
-                // The bar may have risen since the 1-bit pass kept the slot.
-                if list.len(best) == r && !float.gt(c.upper, best[r - 1].est) {
+            list.truncate(mut lanes, 0)
+            scan_block(block.signs, probe.luts, pairs, mut lanes)
+            let count = list.len(block.keys)
+            for slot in 0u64 .. count {
+                let acc: u64 = int.widen(lanes[(slot % 2) * 16 + slot / 2])
+                let pop: u64 = int.widen(block.pop[slot])
+                let signed = 2.0 * probe.lo * to_f64(int.narrow(pop)) + 2.0 * probe.delta * to_f64(
+                    int.narrow(acc)) - probe.total
+                let upper = probe.centre + block.base[slot] + m * (block.f[slot] * signed +
+                    block.g[slot] * probe.norm)
+                if list.len(best) == r && !float.gt(upper, best[r - 1].est) {
                     continue
                 }
-                let Some(section) = view codes[c.section] else {
-                    return Error(Store(MigrationFault))
+                let key = view block.keys[slot]
+                if !allowed_bytes(v, filter, key)? {
+                    continue
                 }
-                let h = float.from_bits64(list.word_le(section, c.at))
-                let mut z = 0i64
-                for i in 0u64 .. code_bytes {
-                    let b = section[c.at + 8 + i]
-                    let lo: i64 = int.widen(b & 15)
-                    let hi: i64 = int.widen(b >> 4)
-                    z += (2 * lo - 15) * probe.residual[2 * i] + (2 * hi - 15) * probe.residual[2 *
-                        i + 1]
+                if holds(changed, key) || (shadowed(tx, v, ids, gi, key) ?=> |e| Store(e)) {
+                    continue
                 }
-                admit(mut best, r, Est(key: clone(c.key), est: probe.centre + c.base + m * h *
-                    to_f64(z)))
+                let part = slot / section_slots
+                let section_key: RefineKey = (generation, c32, blk, int.narrow(part))
+                let n = list.len(sections)
+                if n == 0 || sections[n - 1] != section_key {
+                    let first = part * section_slots
+                    list.push(mut sections, section_key)
+                    list.push(mut lengths, (order.min(first + section_slots, count) - first) *
+                        record_bytes)
+                }
+                list.push(mut kept, Kept(key: clone(key), section: list.len(sections) - 1,
+                    at: (slot % section_slots) * record_bytes, upper: upper,
+                    base: block.base[slot]))
             }
+        }
+        if list.len(kept) == 0 {
+            if list.len(best) == r {
+                counted += 1
+            }
+            continue
+        }
+        counted += 1
+        let codes = store.fetch_many(tx, v.tables.refine, sections) ?=> |e| Store(e)
+        for i in 0u64 .. list.len(sections) {
+            let ok = match view codes[i] {
+                Some(section) => list.len(section) == lengths[i],
+                None => false,
+            }
+            if !ok {
+                return Error(Store(MigrationFault))
+            }
+        }
+        for c in kept {
+            // The bar may have risen since the 1-bit pass kept the slot.
+            if list.len(best) == r && !float.gt(c.upper, best[r - 1].est) {
+                continue
+            }
+            let Some(section) = view codes[c.section] else {
+                return Error(Store(MigrationFault))
+            }
+            let h = float.from_bits64(list.word_le(section, c.at))
+            let mut z = 0i64
+            for i in 0u64 .. code_bytes {
+                let b = section[c.at + 8 + i]
+                let lo: i64 = int.widen(b & 15)
+                let hi: i64 = int.widen(b >> 4)
+                z += (2 * lo - 15) * probe.residual[2 * i] + (2 * hi - 15) * probe.residual[2 * i +
+                    1]
+            }
+            admit(mut best, r, Est(key: clone(c.key), est: probe.centre + c.base + m * h * to_f64(
+                z)))
         }
     }
     let mut keys: List[K] = list.with_capacity(list.len(best))

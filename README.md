@@ -152,10 +152,14 @@ of hits as form A: exact scores, nearest first, with equal scores in
 increasing primary key order. The query:
 
 1. Reads the tail (`store.read_tail`) and scores its present rows exactly.
-2. For each generation, ranks its lineage's clusters by the query (by
-   inner product for `Dot`, by distance for `L2`) and reads the best
-   `probes` of them, widened by a filter and continued outward while fewer
-   than `k` candidates are found ("Filtered plans" below).
+2. Spends one probe budget across all published generations. It scores
+   each distinct lineage's centroids against the query once (by inner
+   product for `Dot`, by distance for `L2`), ranks every generation's
+   non-empty clusters together (score, then the older generation, then the
+   lower cluster), and reads the best `probes` of these (generation,
+   cluster) pairs, widened by a filter and continued outward while fewer
+   than `k` candidates are found ("Filtered plans" below). With `G` live
+   generations a query reads `probes` clusters in all, not `G · probes`.
 3. Per probed cluster, quantizes the rotated query residual to 4 bits and
    builds a lookup table. One transaction-bound cursor streams the cluster's
    blocks in order. The integer FastScan kernel sums the lookup table over
@@ -186,7 +190,7 @@ the source is demoted while its published image still pins Cold pages
 
 The kernel takes about 33 steps per vector at 768 dimensions. A query reads
 the tail's rows and each generation's cluster fills, streams the planned
-clusters per generation, checks newer
+(generation, cluster) pairs, checks newer
 generations' mentions for shadowed keys, and fetches up to 10 · k source rows
 in one batch. A query in a `run` records reads of the projection row, the
 tail's span, the fill ranges and the visited block ranges. Its result is
@@ -225,22 +229,22 @@ allowed slots that survive the 1-bit bound.
 
 A form B query under `Only(bits)` plans by the filter's selectivity. Let
 `p` be the number of set bits, `N` the rows the published generations
-index (the sum of their clusters' fills, read once per query), `C_g` and
-`N_g` generation `g`'s clusters and rows, `P` the caller's `probes`, `d`
-the dimensions and `d'` the padded dimensions.
+index (the sum of their clusters' fills, read once per query), `C` the
+number of non-empty clusters across all of them, `P` the caller's
+`probes`, `d` the dimensions and `d'` the padded dimensions.
 
 1. `p = 0`: no row is allowed. The query returns no hits and reads nothing.
 2. Otherwise the query compares the bytes each plan reads. An exact scan
    reads every row's code and key, `E = N · (d + 8)`. Probing reads
-   `S = Σ_g min(N_g, max(⌈N_g · w_g / C_g⌉, ⌈N_g · k / a⌉))` slots of
+   `S = min(N, max(⌈N · w / C⌉, ⌈N · k / a⌉))` slots of
    `d' / 8 + 36` bytes each (sign plane, popcount, three factors and key),
    plus the exact rerank of `min(10 · k, a)` rows of `d + 8` bytes, where
-   `a = min(p, N)` and `w_g = min(C_g, W)`. When `E` is at most that
+   `a = min(p, N)` and `w = min(C, W)`. When `E` is at most that
    probing cost, the query scores every row exactly, as with no image.
-3. Otherwise each generation probes its clusters nearest the query, best
-   first, until `W = P · min(max(⌈N / p⌉, 1), 8)` of them have counted and
-   the tail and the generations probed so far have yielded at least `k`
-   allowed candidates, or its clusters run out. A cluster counts once it
+3. Otherwise the query probes the globally ranked (generation, cluster)
+   pairs, best first, until `W = P · min(max(⌈N / p⌉, 1), 8)` of them have
+   counted and the tail and the pairs probed so far have yielded at least
+   `k` allowed candidates, or the pairs run out. A cluster counts once it
    yields an allowed slot that no newer key masks, or when it is read
    against a full list of `10 · k` candidates. A cluster the filter empties
    does not count, so a filter that allows only rows far from the query
@@ -273,6 +277,12 @@ budget stops with it, never with fewer probes than the plan chose.
   the tail state, the moved row is first under L2. The law also imports two
   populations in key order and checks that a single probe returns the
   brute-force nearest row for a held-out query from the later population.
+- `ivf_global_budget` folds 2,048, 512 and 128 rows of 32 dimensions
+  around 16 centres into three live generations of one lineage and
+  queries at 4 probes. Each query reads at most 4 clusters in all,
+  counted as the distinct (generation, cluster) prefixes of its reads of
+  `far.scan_blocks`, and recall@10 against form A is at least 0.95. Code
+  that spends `probes` per generation reads more than 4.
 - `ivf_refine_reads` (`tests-charges.hirsel`) folds 64 rows of 1,024
   dimensions into one cluster (two blocks of eight refinement sections)
   and counts the look's reads of `far.refine`. A filter that allows no

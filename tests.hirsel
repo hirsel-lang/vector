@@ -780,6 +780,123 @@ fn ivf_recall(clock: Clock, random: Random) -> Result[(), ()] waits {
     Ok(())
 }
 
+// The table id of the published table `name`.
+fn table_id(db: store.Db, name: String) -> u32 {
+    for entry in result.unwrap(store.catalog_entries(store.snapshot(db))) {
+        if entry.name == name && entry.rows != 0 {
+            return entry.id
+        }
+    }
+    fail("ivf law: a published table is empty or missing")
+}
+
+// Form A's and form B's hits on one look, and the distinct (generation,
+// cluster) prefixes of the look's reads in the scan table `scan`: the
+// clusters form B probed.
+fn probed_look(db: store.Db, near: Near, far: Far, scan: u32, q: List[i8], probes: u32) -> (List[
+    vector.Hit[u64]], List[vector.Hit[u64]], u64) waits {
+    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(
+        near), store.copy_env(far), store.copy_env(q), probes), fn(tx, input) -> (Found, Found) {
+        (vector.query(tx, input.0, input.2, IVF_K, Every), vector.query_ivf(tx, input.1, input.2,
+            IVF_K, input.3, Every))
+    }))
+    let Seen(take seen) = take looked else {
+        fail("ivf law: the look did not run")
+    }
+    let mut clusters: List[Bytes] = list.new()
+    for r in seen.reads {
+        let key = match r {
+            Point(key) => key,
+            Span(low, _) => low,
+        }
+        if list.len(key) < 12 {
+            continue
+        }
+        let table: u32 = list.word_be(key, 0)
+        if table != scan {
+            continue
+        }
+        let mut prefix: Bytes = list.with_capacity(8)
+        for i in 4u64 .. 12 {
+            list.push(mut prefix, key[i])
+        }
+        let mut seen_before = false
+        for c in clusters {
+            if c == prefix {
+                seen_before = true
+            }
+        }
+        if !seen_before {
+            list.push(mut clusters, take prefix)
+        }
+    }
+    let pair: (Found, Found) = clone(seen.value)
+    let (take a, take b) = take pair
+    (hits_or_fail(take a), hits_or_fail(take b), list.len(clusters))
+}
+
+// Adds `count` rows from key `first` around the centres to the model and
+// the table, then folds them into one generation; no merge may run.
+fn fold_rows(mut db: store.Db, points: Points, far: Far, mut model: Model, first: u64,
+    count: u64) waits {
+    let mut steps: List[Step] = list.new()
+    for r in first .. first + count {
+        let c = near_centre(r % IVF_CENTRES, 0xb0d9u64 + r)
+        list.push(mut steps, Put(r, clone(c)))
+        list.push(mut model, Some(take c))
+    }
+    write_rows(mut db, points, far, take steps)
+    if settle(mut db, far) != 0 {
+        fail("global budget law: a fold merged generations")
+    }
+}
+
+/// bug: a form B query that spends `probes` per generation, not across
+/// them, reads G * probes clusters when G generations are live.
+/// oracle: the probe budget the caller passes (each probed cluster is a
+/// distinct (generation, cluster) prefix of a scan-table read), and form A's
+/// exhaustive scan for recall@10.
+@test
+fn ivf_global_budget(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let (take opened, points, near, far) = open_far(clock, random, L2, code.describe(row_ordinal),
+        recall_shape())
+    let mut db = take opened
+    let mut model: Model = list.new()
+    // Generations of 2048, 512 and 128 rows: each is larger than all newer
+    // ones together, so the projector keeps all three live.
+    fold_rows(mut db, points, far, mut model, 0, IVF_ROWS)
+    fold_rows(mut db, points, far, mut model, IVF_ROWS, IVF_ROWS / 4)
+    fold_rows(mut db, points, far, mut model, IVF_ROWS + IVF_ROWS / 4, IVF_ROWS / 16)
+    let scan = table_id(db, "far.scan_blocks")
+    let mut found = 0u64
+    for i in 0u64 .. IVF_QUERIES {
+        let q = far_query(i)
+        let (a, b, probed) = probed_look(db, near, far, scan, q, IVF_PROBES)
+        let budget: u64 = int.widen(IVF_PROBES)
+        if probed > budget {
+            fail("global budget law: a query read more than probes clusters across generations")
+        }
+        if list.len(b) != list.len(a) {
+            fail("global budget law: form B returned another number of hits")
+        }
+        for j in 0u64 .. list.len(b) {
+            let Some(c) = view model[b[j].key] else {
+                fail("global budget law: form B returned an absent row")
+            }
+            if b[j].score != model_score(L2, q, c) {
+                fail("global budget law: a form B score is not the row's exact score")
+            }
+            if b[j].score >= a[list.len(a) - 1].score {
+                found += 1
+            }
+        }
+    }
+    recall_line(found)
+    result.unwrap(store.close(take db))
+    Ok(())
+}
+
 // Prefilters (Store 3.3) on both forms of one table: 512 rows of 32
 // dimensions around 16 centres. The PF_PROBES queries read all 16 clusters
 // and ask for at most 10 hits, so form B prunes nothing while the rows a

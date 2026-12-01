@@ -154,7 +154,8 @@ increasing primary key order. The query:
 1. Reads the tail (`store.read_tail`) and scores its present rows exactly.
 2. For each generation, ranks its lineage's clusters by the query (by
    inner product for `Dot`, by distance for `L2`) and reads the best
-   `probes` of them.
+   `probes` of them, widened by a filter and continued outward while fewer
+   than `k` candidates are found ("Filtered plans" below).
 3. Per probed cluster, quantizes the rotated query residual to 4 bits and
    builds a lookup table. One transaction-bound cursor streams the cluster's
    blocks in order. The integer FastScan kernel sums the lookup table over
@@ -184,10 +185,11 @@ the source is demoted while its published image still pins Cold pages
 ### Cost
 
 The kernel takes about 33 steps per vector at 768 dimensions. A query reads
-the tail's rows, streams `probes` clusters per generation, checks newer
+the tail's rows and each generation's cluster fills, streams the planned
+clusters per generation, checks newer
 generations' mentions for shadowed keys, and fetches up to 10 · k source rows
 in one batch. A query in a `run` records reads of the projection row, the
-tail's span and the visited block ranges. Its result is
+tail's span, the fill ranges and the visited block ranges. Its result is
 approximate: rows outside the probed clusters are not seen. The kill-check
 numbers are in the lane report (store-vector-b-3-2-2774).
 
@@ -213,13 +215,41 @@ The filter applies before scoring, not after the cut:
 
 When the scan is exhaustive, a filtered result is therefore the unfiltered
 result with the disallowed rows removed. Form A is always exhaustive. Form
-B is exhaustive with no image, or when it probes every cluster and the
-allowed rows number at most `10 · k`. Otherwise a selective filter only
-improves form B's recall, since the candidates it would have spent on
-disallowed rows go to allowed ones. There is no index per filter value.
-A filtered form B query still reads every probed block's sign plane, but
-only the refinement sections of the allowed slots that survive the 1-bit
-bound.
+B is exhaustive with no image, when it chooses the exact scan below, or
+when it probes every cluster and the allowed rows number at most `10 · k`.
+There is no index per filter value. A filtered form B query reads the sign
+plane of every block it probes, but only the refinement sections of the
+allowed slots that survive the 1-bit bound.
+
+### Filtered plans
+
+A form B query under `Only(bits)` plans by the filter's selectivity. Let
+`p` be the number of set bits, `N` the rows the published generations
+index (the sum of their clusters' fills, read once per query), `C_g` and
+`N_g` generation `g`'s clusters and rows, `P` the caller's `probes`, `d`
+the dimensions and `d'` the padded dimensions.
+
+1. `p = 0`: no row is allowed. The query returns no hits and reads nothing.
+2. Otherwise the query compares the bytes each plan reads. An exact scan
+   reads every row's code and key, `E = N · (d + 8)`. Probing reads
+   `S = Σ_g min(N_g, max(⌈N_g · w_g / C_g⌉, ⌈N_g · k / a⌉))` slots of
+   `d' / 8 + 36` bytes each (sign plane, popcount, three factors and key),
+   plus the exact rerank of `min(10 · k, a)` rows of `d + 8` bytes, where
+   `a = min(p, N)` and `w_g = min(C_g, W)`. When `E` is at most that
+   probing cost, the query scores every row exactly, as with no image.
+3. Otherwise each generation probes its clusters nearest the query, best
+   first, until `W = P · min(max(⌈N / p⌉, 1), 8)` of them have counted and
+   the tail and the generations probed so far have yielded at least `k`
+   allowed candidates, or its clusters run out. A cluster counts once it
+   yields an allowed slot that no newer key masks, or when it is read
+   against a full list of `10 · k` candidates. A cluster the filter empties
+   does not count, so a filter that allows only rows far from the query
+   still gets `W` clusters' worth of them.
+
+`Every` plans with `W = P` and the same rule. The plan reads only the fill rows and the
+filter, so it is the same for every run of a query on one snapshot. Every
+cluster probed costs steps; a query that would overrun the caller's step
+budget stops with it, never with fewer probes than the plan chose.
 
 ## Laws
 
@@ -250,11 +280,17 @@ bound.
   exactly one section and returns form A's filtered hit.
 - `prefilter` puts both forms on a 512-row table with the non-identity
   ordinal `3 · key + 1` and a 1,000-bit filter that allows 26 rows (keys
-  that would match past the bitset's end are not allowed). Every query
-  probes all 16 clusters. Under L2 and Dot, before publication, after it,
+  that would match past the bitset's end are not allowed). These queries
+  probe all 16 clusters. Under L2 and Dot, before publication, after it,
   and in a run whose own writes delete the filtered best row and move an
   allowed row, a disallowed row and a row past the bitset onto the query:
   both forms' unfiltered lists over every row agree, and each form's
   filtered top 4 and top 10 equal its unfiltered list without the
   disallowed rows. The same holds for an empty filter. The law fails if no
-  unfiltered top k held a disallowed row.
+  unfiltered top k held a disallowed row. After publication, form B also
+  runs at 2 of 16 probes with k 10 under filters that allow 25%, 10%, 1%
+  and 0.1% of the rows (at least one), each drawn at random and taken as
+  the rows form A ranks last for the query. Each returns `min(k, allowed)`
+  allowed rows at their exact scores, and recall@10 against form A's
+  filtered list is at least 0.95 for each selectivity and kind. A filter
+  with no bit set makes no Store read.

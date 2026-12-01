@@ -781,9 +781,9 @@ fn ivf_recall(clock: Clock, random: Random) -> Result[(), ()] waits {
 }
 
 // Prefilters (Store 3.3) on both forms of one table: 512 rows of 32
-// dimensions around 16 centres. Every query reads all 16 clusters and asks
-// for at most 10 hits, so form B prunes nothing while the rows a filter
-// allows number at most 10 * k: its scan is exhaustive.
+// dimensions around 16 centres. The PF_PROBES queries read all 16 clusters
+// and ask for at most 10 hits, so form B prunes nothing while the rows a
+// filter allows number at most 10 * k: its scan is exhaustive.
 const PF_ROWS: u64 = 512
 
 const PF_PROBES: u32 = 16
@@ -938,16 +938,164 @@ fn pf_state(db: store.Db, near: Near, far: Far) -> u64 waits {
     outside
 }
 
+// Selective filters on form B at two probes of 16, with k 10.
+const SEL_PROBES: u32 = 2
+
+const SEL_K: u64 = 10
+
+// Form A's exhaustive list under `filter` and form B's top SEL_K at
+// SEL_PROBES under it, on one look.
+fn probe_look(db: store.Db, near: Near, far: Far, q: List[i8], filter: vector.Filter) -> (List[
+    vector.Hit[u64]], List[vector.Hit[u64]]) waits {
+    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(
+        near), store.copy_env(far), store.copy_env(q), store.copy_env(filter)), fn(tx, input) -> (
+        Found, Found) {
+        (vector.query(tx, input.0, input.2, PF_ALL, input.3), vector.query_ivf(tx, input.1, input.2,
+            SEL_K, SEL_PROBES, input.3))
+    }))
+    let Seen(take seen) = take looked else {
+        fail("prefilter law: the look did not run")
+    }
+    let pair: (Found, Found) = clone(seen.value)
+    let (take a, take b) = take pair
+    (hits_or_fail(take a), hits_or_fail(take b))
+}
+
+// How many Store reads form B makes for a filter with no bit set.
+fn empty_filter_reads(db: store.Db, far: Far, q: List[i8]) -> u64 waits {
+    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(
+        far), store.copy_env(q)), fn(tx, input) -> Found {
+        vector.query_ivf(tx, input.0, input.1, SEL_K, SEL_PROBES, Only(std.bitset.new(PF_BITS)))
+    }))
+    let Seen(take seen) = take looked else {
+        fail("prefilter law: the look did not run")
+    }
+    let found: Found = clone(seen.value)
+    if list.len(hits_or_fail(take found)) != 0 {
+        fail("prefilter law: a filter with no bit set returned hits")
+    }
+    list.len(seen.reads)
+}
+
+fn filter_of(keys: List[u64]) -> std.bitset.BitSet {
+    let mut bits = std.bitset.new(spread(PF_ROWS))
+    for key in keys {
+        std.bitset.set(mut bits, spread(key))
+    }
+    take bits
+}
+
+// `count` distinct keys drawn from `seed`.
+fn random_keys(count: u64, seed: u64) -> List[u64] {
+    let mut taken = std.bitset.new(PF_ROWS)
+    let mut out: List[u64] = list.new()
+    let mut state = seed
+    while list.len(out) < count {
+        let key = draw(mut state) % PF_ROWS
+        if !std.bitset.get(taken, key) {
+            std.bitset.set(mut taken, key)
+            list.push(mut out, key)
+        }
+    }
+    take out
+}
+
+// The `count` rows form A ranks last for the query: a filter
+// anti-correlated with it.
+fn farthest_keys(all: List[vector.Hit[u64]], count: u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for i in list.len(all) - count .. list.len(all) {
+        list.push(mut out, all[i].key)
+    }
+    take out
+}
+
+// Form B's list under a filter that allows `count` rows holds min(k,
+// count) distinct allowed rows at their exact scores, in rank order.
+// Returns how many score at least form A's last filtered score.
+fn selective_case(a: List[vector.Hit[u64]], b: List[vector.Hit[u64]], count: u64) -> u64 {
+    let want = order.min(SEL_K, count)
+    if list.len(a) != count {
+        fail("prefilter law: form A's filtered list does not hold every allowed row")
+    }
+    if list.len(b) != want {
+        fail(
+            "prefilter law: a selective filter at two probes returned fewer than min(k, allowed) hits")
+    }
+    let mut good = 0u64
+    for i in 0u64 .. want {
+        if i > 0 && !(b[i - 1].score > b[i].score || (b[i - 1].score == b[i].score && b[i - 1].key <
+            b[i].key)) {
+            fail("prefilter law: form B's filtered hits are out of rank order")
+        }
+        let mut scored = false
+        for h in a {
+            if h.key == b[i].key && h.score == b[i].score {
+                scored = true
+            }
+        }
+        if !scored {
+            fail("prefilter law: a filtered form B hit is not an allowed row at its exact score")
+        }
+        if b[i].score >= a[want - 1].score {
+            good += 1
+        }
+    }
+    good
+}
+
+// For each query: no Store read under a filter with no bit set; then, at
+// 25%, 10%, 1% and 0.1% of the rows (at least one), a random filter and
+// the anti-correlated one. Adds each case's recall to slot 2 * selectivity
+// + kind.
+fn selective_probes(db: store.Db, near: Near, far: Far, mut found: List[u64], mut wanted: List[
+    u64]) waits {
+    let divisors: Inline[u64, 4] =[4, 10, 100, 1000]
+    for i in 0u64 .. 4 {
+        let q = far_query(i)
+        if empty_filter_reads(db, far, q) != 0 {
+            fail("prefilter law: a filter with no bit set read the Store")
+        }
+        let (all, _) = probe_look(db, near, far, q, Every)
+        for d in 0u64 .. 4 {
+            let count = order.max(PF_ROWS / divisors[d], 1)
+            for kind in 0u64 .. 2 {
+                let keys = if kind == 0 {
+                    random_keys(count, 0xf17e0000u64 + i * 16 + d)
+                } else {
+                    farthest_keys(all, count)
+                }
+                let (a, b) = probe_look(db, near, far, q, Only(filter_of(keys)))
+                let slot = d * 2 + kind
+                found[slot] = found[slot] + selective_case(a, b, count)
+                wanted[slot] = wanted[slot] + order.min(SEL_K, count)
+            }
+        }
+    }
+}
+
 /// bug: a filter applied after form A's or form B's top-k cut, or after form
 /// B's 10 * k candidate cut, returns fewer or other rows than the unfiltered
 /// list without the rows outside the filter; so does a filter that reads a
 /// key as its ordinal, lets a tail row or an ordinal past the bitset
-/// through, or drops a tail key from the generations' mask.
-/// oracle: the unfiltered model top-k list with the rows outside the filter removed.
+/// through, or drops a tail key from the generations' mask. Form B probing a
+/// fixed two clusters under a filter that allows 1% or 0.1% of the rows
+/// returns fewer than min(k, allowed) hits; a filter with no bit set that
+/// still reads the image costs a full probe for no answer.
+/// oracle: the unfiltered model top-k list with the rows outside the filter
+/// removed; form A's exhaustive filtered list for the two-probe cases.
 @test
 fn prefilter(clock: Clock, random: Random) -> Result[(), ()] waits {
     let metrics: Inline[vector.Metric, 2] =[L2, Dot]
     let mut outside = 0u64
+    let mut found: List[u64] = list.new()
+    let mut wanted: List[u64] = list.new()
+    for _ in 0u64 .. 8 {
+        list.push(mut found, 0u64)
+        list.push(mut wanted, 0u64)
+    }
     for metric in metrics {
         let (take opened, points, near, far) = open_far(clock, random, metric, code.describe(
             spread), recall_shape())
@@ -961,6 +1109,7 @@ fn prefilter(clock: Clock, random: Random) -> Result[(), ()] waits {
         outside += pf_state(db, near, far)
         let _ = settle(mut db, far)
         outside += pf_state(db, near, far)
+        selective_probes(db, near, far, mut found, mut wanted)
         // The tail, in the writing transaction and after it: the filtered
         // best row deleted, another allowed row and a row past the bitset
         // moved onto the query.
@@ -988,6 +1137,11 @@ fn prefilter(clock: Clock, random: Random) -> Result[(), ()] waits {
     }
     if outside == 0 {
         fail("prefilter law: no unfiltered top k held a row outside the filter")
+    }
+    for slot in 0u64 .. 8 {
+        if found[slot] * 100 < wanted[slot] * 95 {
+            fail("prefilter law: filtered form B at two probes has recall@10 below 0.95")
+        }
     }
     Ok(())
 }

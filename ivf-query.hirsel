@@ -269,21 +269,92 @@ fn shadowed[K, V](tx: store.Tx, v: Ivf[K, V], ids: List[u32], from: u64, key: By
     Ok(false)
 }
 
+// One published generation as a query plans it: its lineage, and each of
+// its clusters' row count.
+type GenPlan {
+    id: u32,
+    at: u64,
+    lineage: Option[u32],
+    trained: Trained,
+    fills: List[u32],
+    rows: u64
+}
+
+// Bytes a query reads per row: an exact scan reads the row's code and key,
+// a probe its slot's sign plane, popcount, three factors and key.
+fn row_bytes(dims: u64) -> u64 {
+    dims + 8
+}
+
+fn slot_bytes(padded: u64) -> u64 {
+    padded / 8 + 36
+}
+
+fn ceil_div(a: u64, b: u64) -> u64 {
+    (a + b - 1) / b
+}
+
+// How many times `probes` a filter that sets `passing` bits over `rows`
+// indexed rows reads in each generation: rows / passing, at least 1 and at
+// most 8.
+fn widening(rows: u64, passing: u64) -> u64 {
+    order.max(order.min(ceil_div(rows, passing), 8), 1)
+}
+
+// Whether an exact scan of the source reads no more bytes than probing the
+// generations for a filter that sets `passing` bits (README "Filtered
+// plans").
+fn exact_is_cheaper(plans: List[GenPlan], dims: u64, padded: u64, k: u64, probes: u64,
+    passing: u64) -> bool {
+    let mut rows = 0u64
+    for g in plans {
+        rows += g.rows
+    }
+    if rows == 0 {
+        return false
+    }
+    let allowed = order.min(passing, rows)
+    let wide = probes * widening(rows, passing)
+    let mut scanned = 0u64
+    for g in plans {
+        if g.trained.clusters == 0 {
+            continue
+        }
+        let budget = order.min(g.trained.clusters, wide)
+        let by_probes = ceil_div(g.rows * budget, g.trained.clusters)
+        let by_hits = ceil_div(g.rows * k, allowed)
+        scanned += order.min(g.rows, order.max(by_probes, by_hits))
+    }
+    let probe = scanned * slot_bytes(padded) + order.min(RERANK * k, allowed) * row_bytes(dims)
+    rows * row_bytes(dims) <= probe
+}
+
 // The `k` rows nearest `q` among the rows `tx` sees, nearest first, with
 // exact scores; equal scores rank in increasing primary key order, as in
-// form A. Each generation is read in the `probes` clusters of its lineage
-// nearest `q`; the tail's rows are scored exactly. A candidate's 1-bit
+// form A. Each generation is read over the clusters of its lineage nearest
+// `q`, best first: at least `probes` of them, `probes` widened by a filter's
+// selectivity, and past those until `k` allowed rows are found or the
+// clusters run out. The tail's rows are scored exactly. A candidate's 1-bit
 // upper bound prunes it against the 10 * k best extended estimates; each
 // probed cluster fetches the refinement sections of its kept slots in one
 // fetch_many, and the 10 * k best are reranked exactly from their rows
 // through fetch_many.
-// With no image to read, every row is scored exactly. A row `filter` does not allow is
-// skipped before it is admitted or scored exactly, so the 10 * k candidates
-// are all allowed rows (Store 3.3).
+// With no image to read, or when a filter allows so few rows that reading
+// them all costs no more than probing, every row is scored exactly. A filter
+// with no bit set returns no hits and reads nothing. A row `filter` does not
+// allow is skipped before it is admitted or scored exactly, so the 10 * k
+// candidates are all allowed rows (Store 3.3).
 pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: u32,
     filter: Filter) -> Result[List[Hit[K]], Error] {
     if list.len(q) != v.dims {
         return Error(Dimensions(list.len(q), v.dims))
+    }
+    let passing = match filter {
+        Every => None,
+        Only(bits) => Some(std.bitset.count(bits)),
+    }
+    if let Some(0) = passing {
+        return Ok(list.new())
     }
     let mut cands: List[Cand] = list.new()
     let mut changed: List[Bytes] = list.new()
@@ -320,6 +391,43 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
     for held in projection.generations {
         list.push(mut ids, held.id)
     }
+    let mut plans: List[GenPlan] = list.new()
+    for gi in 0u64 .. list.len(ids) {
+        let generation = ids[gi]
+        let Some(meta) = store.fetch(tx, v.tables.gens, generation) ?=> |e| Store(e) else {
+            continue
+        }
+        let t = lineage_of(tx, v, meta.lineage) ?=> |e| Store(e)
+        let mut fills: List[u32] = list.with_capacity(t.clusters)
+        for _ in 0u64 .. t.clusters {
+            list.push(mut fills, 0u32)
+        }
+        let mut rows = 0u64
+        let end: u32 = int.narrow(t.clusters)
+        let mut cursor = store.range(tx, v.tables.fill, Included((generation, 0u32)), Excluded((
+            generation, end))) ?=> |e| Store(e)
+        while let Some((key, filled)) = (store.next_in(tx, mut cursor) ?=> |e| Store(e)) {
+            let c: u64 = int.widen(key.1)
+            fills[c] = filled
+            rows += int.widen(filled)
+        }
+        list.push(mut plans, GenPlan(id: generation, at: gi, lineage: meta.lineage, trained: take t,
+            fills: take fills, rows: rows))
+    }
+    let asked: u64 = int.widen(probes)
+    let mut wide = asked
+    if let Some(p) = passing {
+        if exact_is_cheaper(plans, v.dims, v.padded, k, asked, p) {
+            return exact_scan(tx, v, q, k, filter)
+        }
+        let mut indexed = 0u64
+        for g in plans {
+            indexed += g.rows
+        }
+        if indexed > 0 {
+            wide = asked * widening(indexed, p)
+        }
+    }
     let rotation = rotation_signs(v.padded)
     let rotated_q = rotate(rotation, v.padded, widened(q, v.padded))
     let pairs = v.padded / 8
@@ -333,23 +441,30 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
     for _ in 0u64 .. v.padded {
         list.push(mut zero, 0i64)
     }
-    for gi in 0u64 .. list.len(ids) {
-        let generation = ids[gi]
-        let Some(meta) = store.fetch(tx, v.tables.gens, generation) ?=> |e| Store(e) else {
-            continue
-        }
-        let t = lineage_of(tx, v, meta.lineage) ?=> |e| Store(e)
-        let m = match v.metric {
-            Dot => 1.0f64,
-            L2 => 2.0f64,
-        }
-        for cluster in nearest_clusters(v.metric, t, v.dims, q, int.widen(probes)) {
+    let m = match v.metric {
+        Dot => 1.0f64,
+        L2 => 2.0f64,
+    }
+    for plan in plans {
+        let generation = plan.id
+        let gi = plan.at
+        let ranked = nearest_clusters(v.metric, plan.trained, v.dims, q, plan.trained.clusters)
+        // A cluster counts toward the budget once it yields an allowed,
+        // unmasked slot, or is read against a full candidate list. Past
+        // the budget, probe outward only while fewer than k allowed rows
+        // are found.
+        let mut counted = 0u64
+        for nth in 0u64 .. list.len(ranked) {
+            if counted >= wide && list.len(cands) + list.len(best) >= k {
+                break
+            }
+            let cluster = ranked[nth]
             let c32: u32 = int.narrow(cluster)
-            let Some(filled) = store.fetch(tx, v.tables.fill, (generation, c32)) ?=> |e| Store(
-                e) else {
+            let filled = plan.fills[cluster]
+            if filled == 0 {
                 continue
             }
-            let rotated_c = match meta.lineage {
+            let rotated_c = match plan.lineage {
                 Some(lineage) => match store.fetch(tx, v.tables.rotated, (lineage,
                     c32)) ?=> |e| Store(e) {
                     Some(take found) => take found,
@@ -357,8 +472,8 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
                 },
                 None => clone(zero),
             }
-            let probe = probe_of(v.metric, q, t.centroids, cluster * v.dims, v.dims, rotated_q,
-                rotated_c, v.padded)
+            let probe = probe_of(v.metric, q, plan.trained.centroids, cluster * v.dims, v.dims,
+                rotated_q, rotated_c, v.padded)
             let block_count = (filled + 31) / 32
             // The 1-bit pass reads only the sign planes. A slot that its
             // bound, the filter, the tail or a newer generation rules out
@@ -411,8 +526,12 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
                 }
             }
             if list.len(kept) == 0 {
+                if list.len(best) == r {
+                    counted += 1
+                }
                 continue
             }
+            counted += 1
             let codes = store.fetch_many(tx, v.tables.refine, sections) ?=> |e| Store(e)
             for i in 0u64 .. list.len(sections) {
                 let ok = match view codes[i] {

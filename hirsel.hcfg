@@ -9,8 +9,7 @@ pkg_v1.Package(
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("store", Path(package: "store", major: 1, path: "../store", authority: [Dir, Clock, Random,
-            Tasks])),
+        ("store", Path(package: "store", major: 1, path: "../store", authority: [Dir, Clock, Random, Telemetry, Tasks])),
     ],
     tests: Some(Tests(
         sources: [

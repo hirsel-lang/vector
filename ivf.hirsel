@@ -63,22 +63,22 @@ type Block: codec {
     g: List[f64]
 }
 
-// Section zero is the FastScan plane. The following sections store, in
-// slot order, each factor's eight little-endian bytes followed by its
-// padded / 2 bytes of 4-bit codes.
-type BlockSection: codec = Scan(Block) | Refine(PackedCodes)
-
 // A generation mention retains the raw code for re-encoding during merges.
 type Mention: codec = At(List[i8]) | Masked
 
-// Layout 2 adds the section component to the stored block key. Store checks
-// that key's catalog schema before binding the table or opening any rows.
-pub const IVF_LAYOUT_VERSION: u64 = 2
+// A FastScan block's key: (generation, cluster, block).
+type ScanKey = (u32, u32, u32)
 
-type BlockKeyV2 = (u32, u32, u32, u32)
+// A refinement section's key: (generation, cluster, block, section). A
+// section stores, in slot order, each of up to refinement_slots(padded)
+// vectors' factor as eight little-endian bytes followed by its padded / 2
+// bytes of 4-bit codes. The sections live in their own table, so a query
+// reads only those that hold a slot the 1-bit pass kept.
+type RefineKey = (u32, u32, u32, u32)
 
 type IvfTables: shareable + send {
-    blocks: store.Table[BlockKeyV2, BlockSection],
+    scan: store.Table[ScanKey, Block],
+    refine: store.Table[RefineKey, PackedCodes],
     mentions: store.Table[(u32, Bytes), Mention],
     fill: store.Table[(u32, u32), u32],
     gens: store.Table[u32, GenMeta],
@@ -129,11 +129,10 @@ pub fn declare_ivf[K, V](mut d: store.Declare, source: store.Table[K, V], name: 
     }
     let padded = padded_dims(shape.dims)
     let decl = store.projection(mut d, name) ?=> |e| Store(e)
-    let blocks: store.Table[BlockKeyV2, BlockSection] = sub_table(mut d, name, ".blocks",
-        std.codec.key_of(), std.codec.of()) ?=> |e| match e {
-        Schema(0) => IvfLayoutMismatch(IVF_LAYOUT_VERSION),
-        _ => Store(e),
-    }
+    let scan: store.Table[ScanKey, Block] = sub_table(mut d, name, ".scan_blocks",
+        std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
+    let refine: store.Table[RefineKey, PackedCodes] = sub_table(mut d, name, ".refine",
+        std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
     let mentions: store.Table[(u32, Bytes), Mention] = sub_table(mut d, name, ".mentions",
         std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
     let fill: store.Table[(u32, u32), u32] = sub_table(mut d, name, ".fill", std.codec.key_of(),
@@ -144,8 +143,8 @@ pub fn declare_ivf[K, V](mut d: store.Declare, source: store.Table[K, V], name: 
         std.codec.key_u32(), std.codec.of()) ?=> |e| Store(e)
     let rotated: store.Table[(u32, u32), List[i64]] = sub_table(mut d, name, ".rotated",
         std.codec.key_of(), std.codec.of_list()) ?=> |e| Store(e)
-    let tables = IvfTables(blocks: take blocks, mentions: take mentions, fill: take fill,
-        gens: take gens, lineages: take lineages, rotated: take rotated)
+    let tables = IvfTables(scan: take scan, refine: take refine, mentions: take mentions,
+        fill: take fill, gens: take gens, lineages: take lineages, rotated: take rotated)
     let v: Ivf[K, V] = Ivf(tables: take tables, source: clone(source), decl: clone(decl),
         extract: extract, ordinal: ordinal, metric: metric, dims: shape.dims, padded: padded,
         clusters: shape.clusters, name: clone(name))
@@ -591,10 +590,9 @@ fn append[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, take key: Bytes
     let blk = filled / 32
     let slot = filled % 32
     let pairs = v.padded / 8
-    let block_key = (generation, cluster, blk, 0u32)
-    let mut block = match store.fetch(tx, v.tables.blocks, block_key)? {
-        Some(Scan(take found)) => take found,
-        Some(Refine(_)) => return Error(MigrationFault),
+    let block_key = (generation, cluster, blk)
+    let mut block = match store.fetch(tx, v.tables.scan, block_key)? {
+        Some(take found) => take found,
         None => {
             let mut plane: Bytes = list.with_capacity(pairs * BATCH)
             for _ in 0u64 .. pairs * BATCH {
@@ -613,17 +611,16 @@ fn append[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, take key: Bytes
     list.push(mut block.base, base)
     list.push(mut block.f, f)
     list.push(mut block.g, g)
-    store.put(mut tx, v.tables.blocks, block_key, Scan(take block))?
-    let part: u32 = int.narrow(1 + at / refinement_slots(v.padded))
+    store.put(mut tx, v.tables.scan, block_key, take block)?
+    let part: u32 = int.narrow(at / refinement_slots(v.padded))
     let refine_key = (generation, cluster, blk, part)
-    let mut refinement = match store.fetch(tx, v.tables.blocks, refine_key)? {
-        Some(Refine(take found)) => take found,
-        Some(Scan(_)) => return Error(MigrationFault),
+    let mut refinement = match store.fetch(tx, v.tables.refine, refine_key)? {
+        Some(take found) => take found,
         None => list.new(),
     }
     list.put_word_le(mut refinement, float.to_bits64(h))
     list.append(mut refinement, ex)
-    store.put(mut tx, v.tables.blocks, refine_key, Refine(take refinement))?
+    store.put(mut tx, v.tables.refine, refine_key, take refinement)?
     store.put(mut tx, v.tables.fill, (generation, cluster), filled + 1)?
     store.put(mut tx, v.tables.mentions, (generation, key), At(take raw))
 }
@@ -709,10 +706,28 @@ fn ivf_drop[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, limits: store
     if budget == 0 {
         return Ok(true)
     }
-    let mut blocks: List[BlockKeyV2] = list.new()
+    let mut sections: List[RefineKey] = list.new()
     {
-        let mut cursor = store.range(tx, v.tables.blocks, Included((generation, 0u32, 0u32, 0u32)),
+        let mut cursor = store.range(tx, v.tables.refine, Included((generation, 0u32, 0u32, 0u32)),
             Excluded((generation + 1, 0u32, 0u32, 0u32)))?
+        while list.len(sections) < budget {
+            let Some((key, _)) = store.next_in(tx, mut cursor)? else {
+                break
+            }
+            list.push(mut sections, key)
+        }
+    }
+    for key in sections {
+        let _ = store.delete(mut tx, v.tables.refine, key)?
+    }
+    budget -= list.len(sections)
+    if budget == 0 {
+        return Ok(true)
+    }
+    let mut blocks: List[ScanKey] = list.new()
+    {
+        let mut cursor = store.range(tx, v.tables.scan, Included((generation, 0u32, 0u32)),
+            Excluded((generation + 1, 0u32, 0u32)))?
         while list.len(blocks) < budget {
             let Some((key, _)) = store.next_in(tx, mut cursor)? else {
                 break
@@ -721,7 +736,7 @@ fn ivf_drop[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, limits: store
         }
     }
     for key in blocks {
-        let _ = store.delete(mut tx, v.tables.blocks, key)?
+        let _ = store.delete(mut tx, v.tables.scan, key)?
     }
     budget -= list.len(blocks)
     if budget == 0 {

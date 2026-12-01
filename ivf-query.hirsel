@@ -10,6 +10,17 @@ type Est {
     est: f64
 }
 
+// A slot the 1-bit pass kept: its key, its refinement section's position in
+// the cluster's fetch, its record's offset in that section, its 1-bit upper
+// bound and its estimator base.
+type Kept {
+    key: Bytes,
+    section: u64,
+    at: u64,
+    upper: f64,
+    base: f64
+}
+
 fn cand_order(a: Cand, b: Cand) -> Order {
     if a.score > b.score {
         return Less
@@ -262,8 +273,10 @@ fn shadowed[K, V](tx: store.Tx, v: Ivf[K, V], ids: List[u32], from: u64, key: By
 // exact scores; equal scores rank in increasing primary key order, as in
 // form A. Each generation is read in the `probes` clusters of its lineage
 // nearest `q`; the tail's rows are scored exactly. A candidate's 1-bit
-// upper bound prunes it against the 10 * k best extended estimates, and
-// those 10 * k are reranked exactly from their rows through fetch_many.
+// upper bound prunes it against the 10 * k best extended estimates; each
+// probed cluster fetches the refinement sections of its kept slots in one
+// fetch_many, and the 10 * k best are reranked exactly from their rows
+// through fetch_many.
 // With no image to read, every row is scored exactly. A row `filter` does not allow is
 // skipped before it is admitted or scored exactly, so the 10 * k candidates
 // are all allowed rows (Store 3.3).
@@ -347,63 +360,88 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
             let probe = probe_of(v.metric, q, t.centroids, cluster * v.dims, v.dims, rotated_q,
                 rotated_c, v.padded)
             let block_count = (filled + 31) / 32
-            let mut blocks = store.range(tx, v.tables.blocks, Included((generation, c32, 0u32,
-                0u32)), Excluded((generation, c32, block_count, 0u32))) ?=> |e| Store(e)
+            // The 1-bit pass reads only the sign planes. A slot that its
+            // bound, the filter, the tail or a newer generation rules out
+            // never reads its refinement section.
+            let mut kept: List[Kept] = list.new()
+            let mut sections: List[RefineKey] = list.new()
+            let mut lengths: List[u64] = list.new()
+            let mut blocks = store.range(tx, v.tables.scan, Included((generation, c32, 0u32)),
+                Excluded((generation, c32, block_count))) ?=> |e| Store(e)
             for blk in 0u32 .. block_count {
-                let Some((block_key, Scan(take block))) = (store.next_in(tx,
-                    mut blocks) ?=> |e| Store(e)) else {
+                let Some((block_key, take block)) = (store.next_in(tx, mut blocks) ?=> |e| Store(
+                    e)) else {
                     return Error(Store(MigrationFault))
                 }
-                if block_key != (generation, c32, blk, 0u32) {
+                if block_key != (generation, c32, blk) {
                     return Error(Store(MigrationFault))
                 }
                 list.truncate(mut lanes, 0)
                 scan_block(block.signs, probe.luts, pairs, mut lanes)
-                let mut first = 0u64
-                let mut part = 1u32
-                while first < list.len(block.keys) {
-                    let Some((section_key, Refine(take section))) = (store.next_in(tx,
-                        mut blocks) ?=> |e| Store(e)) else {
-                        return Error(Store(MigrationFault))
+                let count = list.len(block.keys)
+                for slot in 0u64 .. count {
+                    let acc: u64 = int.widen(lanes[(slot % 2) * 16 + slot / 2])
+                    let pop: u64 = int.widen(block.pop[slot])
+                    let signed = 2.0 * probe.lo * to_f64(int.narrow(pop)) + 2.0 * probe.delta *
+                        to_f64(int.narrow(acc)) - probe.total
+                    let upper = probe.centre + block.base[slot] + m * (block.f[slot] * signed +
+                        block.g[slot] * probe.norm)
+                    if list.len(best) == r && !float.gt(upper, best[r - 1].est) {
+                        continue
                     }
-                    let end = order.min(first + section_slots, list.len(block.keys))
-                    if section_key != (generation, c32, blk, part) || list.len(section) != (end -
-                        first) * record_bytes {
-                        return Error(Store(MigrationFault))
+                    let key = view block.keys[slot]
+                    if !allowed_bytes(v, filter, key)? {
+                        continue
                     }
-                    for slot in first .. end {
-                        let acc: u64 = int.widen(lanes[(slot % 2) * 16 + slot / 2])
-                        let pop: u64 = int.widen(block.pop[slot])
-                        let signed = 2.0 * probe.lo * to_f64(int.narrow(pop)) + 2.0 * probe.delta *
-                            to_f64(int.narrow(acc)) - probe.total
-                        let upper = probe.centre + block.base[slot] + m * (block.f[slot] * signed +
-                            block.g[slot] * probe.norm)
-                        if list.len(best) == r && !float.gt(upper, best[r - 1].est) {
-                            continue
-                        }
-                        let key = view block.keys[slot]
-                        if !allowed_bytes(v, filter, key)? {
-                            continue
-                        }
-                        if holds(changed, key) || (shadowed(tx, v, ids, gi, key) ?=> |e| Store(e)) {
-                            continue
-                        }
-                        let at = (slot - first) * record_bytes
-                        let h = float.from_bits64(list.word_le(section, at))
-                        let mut z = 0i64
-                        for i in 0u64 .. code_bytes {
-                            let b = section[at + 8 + i]
-                            let lo: i64 = int.widen(b & 15)
-                            let hi: i64 = int.widen(b >> 4)
-                            z += (2 * lo - 15) * probe.residual[2 * i] + (2 * hi - 15) *
-                                probe.residual[2 * i + 1]
-                        }
-                        admit(mut best, r, Est(key: clone(key), est: probe.centre +
-                            block.base[slot] + m * h * to_f64(z)))
+                    if holds(changed, key) || (shadowed(tx, v, ids, gi, key) ?=> |e| Store(e)) {
+                        continue
                     }
-                    first = end
-                    part += 1
+                    let part = slot / section_slots
+                    let section_key: RefineKey = (generation, c32, blk, int.narrow(part))
+                    let n = list.len(sections)
+                    if n == 0 || sections[n - 1] != section_key {
+                        let first = part * section_slots
+                        list.push(mut sections, section_key)
+                        list.push(mut lengths, (order.min(first + section_slots, count) - first) *
+                            record_bytes)
+                    }
+                    list.push(mut kept, Kept(key: clone(key), section: list.len(sections) - 1,
+                        at: (slot % section_slots) * record_bytes, upper: upper,
+                        base: block.base[slot]))
                 }
+            }
+            if list.len(kept) == 0 {
+                continue
+            }
+            let codes = store.fetch_many(tx, v.tables.refine, sections) ?=> |e| Store(e)
+            for i in 0u64 .. list.len(sections) {
+                let ok = match view codes[i] {
+                    Some(section) => list.len(section) == lengths[i],
+                    None => false,
+                }
+                if !ok {
+                    return Error(Store(MigrationFault))
+                }
+            }
+            for c in kept {
+                // The bar may have risen since the 1-bit pass kept the slot.
+                if list.len(best) == r && !float.gt(c.upper, best[r - 1].est) {
+                    continue
+                }
+                let Some(section) = view codes[c.section] else {
+                    return Error(Store(MigrationFault))
+                }
+                let h = float.from_bits64(list.word_le(section, c.at))
+                let mut z = 0i64
+                for i in 0u64 .. code_bytes {
+                    let b = section[c.at + 8 + i]
+                    let lo: i64 = int.widen(b & 15)
+                    let hi: i64 = int.widen(b >> 4)
+                    z += (2 * lo - 15) * probe.residual[2 * i] + (2 * hi - 15) * probe.residual[2 *
+                        i + 1]
+                }
+                admit(mut best, r, Est(key: clone(c.key), est: probe.centre + c.base + m * h *
+                    to_f64(z)))
             }
         }
     }

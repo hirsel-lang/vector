@@ -143,3 +143,110 @@ fn exact_charges(clock: Clock, random: Random) -> Result[(), ()] waits {
     result.unwrap(store.close(take db))
     Ok(())
 }
+
+// Form B's refinement reads: 64 rows of 1024 dimensions in one cluster, two
+// full blocks of eight refinement sections each.
+const REFINE_DIMS: u64 = 1024
+
+const REFINE_ROWS: u64 = 64
+
+fn refine_code(seed: u64) -> List[i8] {
+    let mut state = seed
+    let mut out: List[i8] = list.with_capacity(REFINE_DIMS)
+    for _ in 0u64 .. REFINE_DIMS {
+        let drawn: u8 = int.narrow(draw(mut state) % 201)
+        let x: i64 = int.widen(drawn)
+        list.push(mut out, int.narrow(x - 100))
+    }
+    take out
+}
+
+// Whether a read falls in the table with catalog id `id`: every data-tree
+// key starts with its table's 4-byte big-endian id.
+fn reads_table(r: store.Read, id: u32) -> bool {
+    let key = match r {
+        Point(key) => key,
+        Span(low, _) => low,
+    }
+    if list.len(key) < 4 {
+        return false
+    }
+    let table: u32 = list.word_be(key, 0)
+    table == id
+}
+
+// Form B and form A on one look, and how many of the look's reads fall in
+// the refinement table.
+fn refine_look(db: store.Db, near: Near, far: Far, refine: u32, q: List[i8], k: u64,
+    filter: vector.Filter) -> (List[vector.Hit[u64]], List[vector.Hit[u64]], u64) waits {
+    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(
+        near), store.copy_env(far), store.copy_env(q), k, store.copy_env(filter)), fn(tx, input) ->
+        (Found, Found) {
+        (vector.query_ivf(tx, input.1, input.2, input.3, 1, input.4), vector.query(tx, input.0,
+            input.2, input.3, input.4))
+    }))
+    let Seen(take seen) = take looked else {
+        fail("refine law: the look did not run")
+    }
+    let mut count = 0u64
+    for r in seen.reads {
+        if reads_table(r, refine) {
+            count += 1
+        }
+    }
+    let pair: (Found, Found) = clone(seen.value)
+    let (take b, take a) = take pair
+    (hits_or_fail(take b), hits_or_fail(take a), count)
+}
+
+/// bug: a form B query that reads a block's 4-bit refinement sections before
+/// its 1-bit bound, the filter, the tail mask and the newer-generation mask
+/// have ruled its slots out reads every probed block's sections, so a block
+/// whose 32 slots are all filtered still costs eight refinement rows at 1024
+/// dimensions.
+/// oracle: the filter's hand-chosen allowed set (no indexed key, then exactly
+/// one key), so the only section a query may read is the one holding that
+/// key's slot; hits are form A's exhaustive filtered scan.
+@test
+fn ivf_refine_reads(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let shape = vector.Shape(dims: REFINE_DIMS, clusters: 1, steps: 1099511627776u64)
+    let (take opened, points, near, far) = open_far(clock, random, L2, code.describe(row_ordinal),
+        shape)
+    let mut db = take opened
+    let mut steps: List[Step] = list.new()
+    for key in 0u64 .. REFINE_ROWS {
+        list.push(mut steps, Put(key, refine_code(0x7e5eu64 + key)))
+    }
+    write_rows(mut db, points, far, take steps)
+    let _ = settle(mut db, far)
+    let mut refine: Option[u32] = None
+    for entry in result.unwrap(store.catalog_entries(store.snapshot(db))) {
+        if entry.name == "far.refine" && entry.rows != 0 {
+            refine = Some(entry.id)
+        }
+    }
+    let Some(refine_id) = refine else {
+        fail("refine law: the published refinement table is empty or missing")
+    }
+    let q = refine_code(0x9e37u64)
+    // No indexed key passes: no block reads a section.
+    let mut none = std.bitset.new(REFINE_ROWS + 8)
+    std.bitset.set(mut none, REFINE_ROWS + 3)
+    let (b, a, reads) = refine_look(db, near, far, refine_id, q, 10, Only(take none))
+    if reads != 0 || list.len(a) != 0 || !same_hits(a, b) {
+        fail("refine law: a query whose filter passes no indexed key read a refinement section")
+    }
+    // Only key 40 passes: the other block is wholly filtered, and only the
+    // one section holding key 40's slot is read.
+    let mut one = std.bitset.new(REFINE_ROWS)
+    std.bitset.set(mut one, 40)
+    let (single_b, single_a, single_reads) = refine_look(db, near, far, refine_id, q, 10, Only(
+        take one))
+    if single_reads != 1 || list.len(single_a) != 1 || single_a[0].key != 40 || !same_hits(single_a,
+        single_b) {
+        fail("refine law: a single allowed key read other than its one refinement section")
+    }
+    result.unwrap(store.close(take db))
+    Ok(())
+}

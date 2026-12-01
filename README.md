@@ -99,8 +99,8 @@ Call `vector.declare_ivf(mut d, source, name, metric, code, ordinal, shape)` aft
 trains `clusters` centroids, and every commit that folds rows is bounded at
 `steps`. `dims` of 0, `dims` above 4096 once padded to a power of two (at
 least 8), or 0 clusters are refused with `Shape(shape)`. The call declares
-a projection `name` (its tables are `name.blocks`, `.mentions`, `.fill`,
-`.gens`, `.lineages` and `.rotated`) and registers its projector. The
+a projection `name` (its tables are `name.scan_blocks`, `.refine`,
+`.mentions`, `.fill`, `.gens`, `.lineages` and `.rotated`) and registers its projector. The
 store's head steps it, and `store.project_step(mut db,
 vector.ivf_name(v), limits)` runs the same step.
 
@@ -115,23 +115,19 @@ The projector folds the source into immutable generations (STORE-SPEC
   per vector per 8 dimensions, as the kernel reads them), with the
   estimator's factors.
 - It packs the slots' 4-bit extended codes (Extended RaBitQ) and factors
-  into separately keyed sections beside the sign plane in the same table.
+  into refinement sections of its own table, keyed `(generation, cluster,
+  block, section)`. A section holds up to `4096 / D` slots (at most 32),
+  each as its factor's eight bytes and `D / 2` code bytes, so a query
+  reads only the sections that hold a slot the 1-bit pass kept.
   A key's mention keeps its raw code for merges.
 
-The IVF layout version is `2` (`vector.IVF_LAYOUT_VERSION`). The block
-table's key schema is the on-disk version discriminator. Layout 2 adds the
-section number to the layout 1 key `(generation, cluster, block)`.
-`declare_ivf` returns `IvfLayoutMismatch(2)` if the block table's schema is
-incompatible. The payload is the layout version the program
-expects.
-
-To rebuild a layout 1 index, open the old Store with `store.open_read_only`
-and bind the source vectors with `store.read_only_table`. Declare the source
-table and IVF index in a fresh Store with `Migrate`, seal the declaration,
-and copy the source rows into the new table. Drive the new projector with
-`store.project_step` until it returns `Idle`. After a layout 2 declaration
-succeeds, `store.rebuild(mut db, vector.ivf_name(v))` requests a fresh fold
-of that Store's source rows.
+The IVF layout is 3: sign planes in `name.scan_blocks`, keyed
+`(generation, cluster, block)`, and refinement sections in `name.refine`.
+Layouts 1 and 2 kept both in one `name.blocks` table, and a Store that
+holds one is refused: under `Open`, `declare_ivf` returns
+`Store(Missing("name.scan_blocks"))`; under `Migrate`, `store.seal` returns
+`Undeclared("name.blocks")`. Rebuild such an index by declaring the source
+and the index in a fresh Store and copying the source rows into it.
 
 A delete is a mask. A merge writes each key's newest mention among its
 inputs and encodes the row again under the output's centroids. It writes a
@@ -167,7 +163,11 @@ increasing primary key order. The query:
    as an upper bound. A vector whose bound cannot beat the 10 · k best
    extended estimates so far is pruned.
 5. Skips a key the tail holds or a newer generation mentions. A survivor
-   is scored with its slot's 4-bit code from the block's refinement section.
+   is kept. After the cluster's last block, one `store.fetch_many` reads
+   the refinement sections that hold its kept slots, and each kept slot
+   whose bound still beats the 10 · k best is scored with its 4-bit code.
+   A block whose slots are all pruned, filtered or masked reads no
+   refinement section.
 6. Reranks the 10 · k best estimates exactly from their rows, read with
    `store.fetch_many`, and merges them with the tail's rows.
 
@@ -217,8 +217,9 @@ B is exhaustive with no image, or when it probes every cluster and the
 allowed rows number at most `10 · k`. Otherwise a selective filter only
 improves form B's recall, since the candidates it would have spent on
 disallowed rows go to allowed ones. There is no index per filter value.
-A filtered form B query still reads every probed block: the cost of a
-query does not fall with the filter's selectivity.
+A filtered form B query still reads every probed block's sign plane, but
+only the refinement sections of the allowed slots that survive the 1-bit
+bound.
 
 ## Laws
 
@@ -242,6 +243,11 @@ query does not fall with the filter's selectivity.
   the tail state, the moved row is first under L2. The law also imports two
   populations in key order and checks that a single probe returns the
   brute-force nearest row for a held-out query from the later population.
+- `ivf_refine_reads` (`tests-charges.hirsel`) folds 64 rows of 1,024
+  dimensions into one cluster (two blocks of eight refinement sections)
+  and counts the look's reads of `far.refine`. A filter that allows no
+  indexed row reads no section. A filter that allows exactly one row reads
+  exactly one section and returns form A's filtered hit.
 - `prefilter` puts both forms on a 512-row table with the non-identity
   ordinal `3 · key + 1` and a 1,000-bit filter that allows 26 rows (keys
   that would match past the bitset's end are not allowed). Every query

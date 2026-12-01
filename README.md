@@ -142,8 +142,39 @@ it has `clusters` seeds. Training runs at a generation's first write, when
 no live generation has trained centroids and the source has at least
 `4 · clusters` rows. The training commit's step budget covers the scan
 and clustering. Until training, a generation uses one zero centroid.
-A newer generation takes the newest trained centroids. The index does
-not retrain as the data drifts.
+A newer generation takes the newest trained centroids.
+
+A merge from the oldest generation folds the whole index, and it
+re-clusters when the data has drifted from the lineage. At its first page
+it takes a stride sample of the inputs' rows: with `N` rows in the
+inputs' non-empty clusters laid end to end (oldest input, then cluster,
+then slot), the slots `⌊i · N / S⌋` for `i < S`, with `S = min(N, 32 ·
+clusters)`. It reads one block per sampled block and one mention per
+sampled slot. Each sampled row goes to its nearest centroid of the lineage
+the merge would otherwise use. Against the target fill `N / clusters`, a
+cluster is bloated when its sample share puts it above twice the target
+(more than `2 · S / clusters` sampled rows), and tiny when, with
+`N ≥ 4 · clusters`, its share is below a quarter of it (fewer than
+`S / (4 · clusters)`). With neither, the output keeps that lineage.
+Otherwise the output derives a new lineage, stored under its own id:
+
+1. Tiny clusters are absorbed, the one with the fewest sampled rows first
+   (the lower cluster on a tie), each into the cluster whose centroid is
+   nearest it (the lower on a tie), which keeps its centroid.
+2. Each bloated cluster is split by 2-means over its sampled rows, seeded
+   with its first row and the row farthest from it, then 8 rounds of
+   k-means. The halves are checked again, until no cluster is bloated, a
+   cluster's rows cannot be told apart, or the lineage holds
+   `4 · clusters` centroids.
+
+The output encodes every row under the derived lineage; older generations
+keep theirs, and a query scores each distinct lineage once. The choice is
+stored with the output's first page, so a merge resumed after a restart
+uses the same lineage. A lineage's centroid count is its own (the
+`Lineage` record has always carried it), so the layout is unchanged. A
+merge that starts past the oldest generation folds only recent rows and
+keeps the lineage. The derivation is in the first page's commit, bounded
+by `steps` like the training commit.
 
 ### Querying
 
@@ -283,6 +314,13 @@ budget stops with it, never with fewer probes than the plan chose.
   counted as the distinct (generation, cluster) prefixes of its reads of
   `far.scan_blocks`, and recall@10 against form A is at least 0.95. Code
   that spends `probes` per generation reads more than 4.
+- `ivf_drift` trains on 512 rows around 16 centres, then adds 2,048 rows
+  around 8 centres with every coordinate in 40 .. 100, all of it on one
+  side of the first centroids, and settles, which merges. Every cluster
+  of the published generations then holds at most twice the target fill
+  (2,560 rows over 16 clusters), and recall@10 against form A at 4 probes
+  is at least 0.95 for queries from both populations. A merge that keeps
+  the first lineage leaves the drifted rows in one or two clusters.
 - `ivf_refine_reads` (`tests-charges.hirsel`) folds 64 rows of 1,024
   dimensions into one cluster (two blocks of eight refinement sections)
   and counts the look's reads of `far.refine`. A filter that allows no

@@ -46,3 +46,29 @@ pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), 
     }
     Ok(())
 }
+
+// The largest fill of any cluster of the published generations, and the
+// rows they index.
+pub fn ivf_fill_bound[K, V](db: store.Db, v: Ivf[K, V]) -> Result[(u64, u64), store.Error] waits {
+    let reader = store.reader(db, 0u64)?
+    let looked = store.look(reader, store.snapshot(db), None, store.copy_env(v), fn(tx, env) ->
+        Result[(u64, u64), store.Error] {
+        let row = store.projection_row(tx, env.decl)?
+        let mut most = 0u64
+        let mut rows = 0u64
+        for held in row.generations {
+            let mut cursor = store.range(tx, env.tables.fill, Included((held.id, 0u32)), Excluded((
+                held.id + 1, 0u32)))?
+            while let Some((_, filled)) = store.next_in(tx, mut cursor)? {
+                let n: u64 = int.widen(filled)
+                most = order.max(most, n)
+                rows += n
+            }
+        }
+        Ok((most, rows))
+    })?
+    let Seen(take seen) = take looked else {
+        fail("IVF fill bound: the look did not run")
+    }
+    clone(seen.value)
+}

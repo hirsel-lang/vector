@@ -897,6 +897,105 @@ fn ivf_global_budget(clock: Clock, random: Random) -> Result[(), ()] waits {
     Ok(())
 }
 
+// A centre of the drifted population: every coordinate in 40 .. 100, so
+// all of it lies on one side of the first population's centroids.
+fn drift_centre(c: u64) -> List[i8] {
+    let mut state = 0xd71f0000u64 + c
+    let mut out: List[i8] = list.new()
+    for _ in 0u64 .. IVF_DIMS {
+        let drawn: u8 = int.narrow(draw(mut state) % 61)
+        let x: i64 = int.widen(drawn)
+        list.push(mut out, int.narrow(x + 40))
+    }
+    take out
+}
+
+fn near_drift(c: u64, seed: u64) -> List[i8] {
+    let mut state = seed
+    let middle = drift_centre(c)
+    let mut out: List[i8] = list.new()
+    for j in 0u64 .. IVF_DIMS {
+        let drawn: u8 = int.narrow(draw(mut state) % 25)
+        let noise: i64 = int.widen(drawn)
+        let base: i64 = int.widen(middle[j])
+        list.push(mut out, int.narrow(base + noise - 12))
+    }
+    take out
+}
+
+const DRIFT_A: u64 = 512
+
+const DRIFT_CENTRES: u64 = 8
+
+/// bug: a merge that re-encodes every row under the lineage trained on the
+/// first population leaves the drifted population in the one or two
+/// clusters nearest it, so a probe of them scans most of the index.
+/// oracle: the target fill (rows over shape.clusters) bounds every
+/// cluster's fill at twice it, and form A's exhaustive scan gives recall@10.
+@test
+fn ivf_drift(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let (take opened, points, near, far) = open_far(clock, random, L2, code.describe(row_ordinal),
+        recall_shape())
+    let mut db = take opened
+    let mut model: Model = list.new()
+    let mut steps: List[Step] = list.new()
+    for r in 0u64 .. DRIFT_A {
+        let c = near_centre(r % IVF_CENTRES, 0xa11u64 + r)
+        list.push(mut steps, Put(r, clone(c)))
+        list.push(mut model, Some(take c))
+    }
+    write_rows(mut db, points, far, take steps)
+    let _ = settle(mut db, far)
+    for batch in 0u64 .. 8 {
+        let mut more: List[Step] = list.new()
+        for r in DRIFT_A + batch * 256 .. DRIFT_A + batch * 256 + 256 {
+            let c = near_drift(r % DRIFT_CENTRES, 0xb22u64 + r)
+            list.push(mut more, Put(r, clone(c)))
+            list.push(mut model, Some(take c))
+        }
+        write_rows(mut db, points, far, take more)
+    }
+    if settle(mut db, far) == 0 {
+        fail("drift law: no merge ran")
+    }
+    let (most, rows) = result.unwrap(vector.ivf_fill_bound(db, far))
+    let clusters: u64 = int.widen(recall_shape().clusters)
+    if rows != 5 * DRIFT_A || most * clusters > 2 * rows {
+        fail("drift law: a cluster holds more than twice the target fill after the merge")
+    }
+    let mut found = 0u64
+    for i in 0u64 .. IVF_QUERIES {
+        let q = if i % 2 == 0 {
+            far_query(i)
+        } else {
+            near_drift(i % DRIFT_CENTRES, 0x9e3779b9u64 * (i + 1))
+        }
+        let Ok(a) = look_query(db, near, q, IVF_K) else {
+            fail("drift law: form A refused a query")
+        }
+        let Ok(b) = far_look(db, far, q, IVF_K, IVF_PROBES) else {
+            fail("drift law: form B refused a query")
+        }
+        if list.len(b) != list.len(a) {
+            fail("drift law: form B returned another number of hits")
+        }
+        for j in 0u64 .. list.len(b) {
+            let Some(c) = view model[b[j].key] else {
+                fail("drift law: form B returned an absent row")
+            }
+            if b[j].score != model_score(L2, q, c) {
+                fail("drift law: a form B score is not the row's exact score")
+            }
+            if b[j].score >= a[list.len(a) - 1].score {
+                found += 1
+            }
+        }
+    }
+    recall_line(found)
+    result.unwrap(store.close(take db))
+    Ok(())
+}
+
 // Prefilters (Store 3.3) on both forms of one table: 512 rows of 32
 // dimensions around 16 centres. The PF_PROBES queries read all 16 clusters
 // and ask for at most 10 hits, so form B prunes nothing while the rows a

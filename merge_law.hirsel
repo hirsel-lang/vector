@@ -72,3 +72,58 @@ pub fn ivf_fill_bound[K, V](db: store.Db, v: Ivf[K, V]) -> Result[(u64, u64), st
     }
     clone(seen.value)
 }
+
+// The IVF's stored lineages, as (lineage, clusters) and (lineage, rotated
+// centroids) pairs in key order, and the lineages its generation records
+// name, sorted and distinct.
+pub fn ivf_lineage_audit[K, V](db: store.Db, v: Ivf[K, V]) -> Result[(List[(u32, u64)], List[(u32,
+    u64)], List[u32]), store.Error] waits {
+    let reader = store.reader(db, 0u64)?
+    let looked = store.look(reader, store.snapshot(db), None, store.copy_env(v), fn(tx, env) ->
+        Result[(List[(u32, u64)], List[(u32, u64)], List[u32]), store.Error] {
+        let mut stored: List[(u32, u64)] = list.new()
+        let mut lineages = store.range(tx, env.tables.lineages, Unbounded, Unbounded)?
+        while let Some((id, trained)) = store.next_in(tx, mut lineages)? {
+            list.push(mut stored, (id, int.widen(trained.clusters)))
+        }
+        let mut turned: List[(u32, u64)] = list.new()
+        let mut rotated = store.range(tx, env.tables.rotated, Unbounded, Unbounded)?
+        while let Some(((id, _), _)) = store.next_in(tx, mut rotated)? {
+            let n = list.len(turned)
+            if n != 0 && turned[n - 1].0 == id {
+                turned[n - 1] = (id, turned[n - 1].1 + 1)
+            } else {
+                list.push(mut turned, (id, 1u64))
+            }
+        }
+        let mut named: List[u32] = list.new()
+        let mut gens = store.range(tx, env.tables.gens, Unbounded, Unbounded)?
+        while let Some((_, meta)) = store.next_in(tx, mut gens)? {
+            if let Some(id) = meta.lineage {
+                let mut seen = false
+                for held in named {
+                    if held == id {
+                        seen = true
+                    }
+                }
+                if !seen {
+                    list.push(mut named, id)
+                }
+            }
+        }
+        std.list.sort(mut named, scoped fn(a: u32, b: u32) -> Order {
+            if a < b {
+                Less
+            } else if a == b {
+                Equal
+            } else {
+                Greater
+            }
+        })
+        Ok((take stored, take turned, take named))
+    })?
+    let Seen(take seen) = take looked else {
+        fail("IVF lineage audit: the look did not run")
+    }
+    clone(seen.value)
+}

@@ -996,6 +996,67 @@ fn ivf_drift(clock: Clock, random: Random) -> Result[(), ()] waits {
     Ok(())
 }
 
+/// bug: dropping a generation that encodes under a lineage it inherited
+/// never releases that lineage, so a lineage and its rotated centroids
+/// outlive the last generation that names it.
+/// oracle: the lineages the remaining generation records name, read from
+/// the gens table; each stored lineage holds one rotated centroid per
+/// cluster.
+@test
+fn ivf_lineage_release(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let (take opened, points, _near, far) = open_far(clock, random, L2, code.describe(row_ordinal),
+        recall_shape())
+    let mut db = take opened
+    let mut next = 0u64
+    for cycle in 0u64 .. 3 {
+        let mut steps: List[Step] = list.new()
+        for r in next .. next + DRIFT_A {
+            let c = if cycle % 2 == 0 {
+                near_centre(r % IVF_CENTRES, 0xa11u64 + r)
+            } else {
+                near_drift(r % DRIFT_CENTRES, 0xb22u64 + r)
+            }
+            list.push(mut steps, Put(r, take c))
+        }
+        next += DRIFT_A
+        write_rows(mut db, points, far, take steps)
+        let _ = settle(mut db, far)
+        for batch in 0u64 .. 4 {
+            let mut more: List[Step] = list.new()
+            for r in next .. next + 256 {
+                let c = if cycle % 2 == 0 {
+                    near_drift(r % DRIFT_CENTRES, 0xb22u64 + r + batch)
+                } else {
+                    near_centre(r % IVF_CENTRES, 0xa11u64 + r + batch)
+                }
+                list.push(mut more, Put(r, take c))
+            }
+            next += 256
+            write_rows(mut db, points, far, take more)
+            let _ = settle(mut db, far)
+        }
+    }
+    let (stored, turned, named) = result.unwrap(vector.ivf_lineage_audit(db, far))
+    if list.len(stored) != list.len(named) {
+        fail("lineage law: the stored lineages are not the ones live generations name")
+    }
+    for i in 0u64 .. list.len(named) {
+        if stored[i].0 != named[i] {
+            fail("lineage law: a stored lineage is not one a live generation names")
+        }
+    }
+    if list.len(turned) != list.len(stored) {
+        fail("lineage law: the rotated centroids belong to other lineages than the stored ones")
+    }
+    for i in 0u64 .. list.len(stored) {
+        if turned[i].0 != stored[i].0 || turned[i].1 != stored[i].1 {
+            fail("lineage law: a lineage does not hold one rotated centroid per cluster")
+        }
+    }
+    result.unwrap(store.close(take db))
+    Ok(())
+}
+
 // Prefilters (Store 3.3) on both forms of one table: 512 rows of 32
 // dimensions around 16 centres. The PF_PROBES queries read all 16 clusters
 // and ask for at most 10 hits, so form B prunes nothing while the rows a

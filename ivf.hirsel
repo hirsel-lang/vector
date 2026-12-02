@@ -907,7 +907,7 @@ fn ivf_merge[K, V](mut tx: store.Tx, v: Ivf[K, V], merge: store.Merge, limits: s
 
 // The fold's drop: up to `limits.rows` rows of a retired generation, its
 // mentions first; then its blocks, fill counts and record, and the lineage
-// it trained once no other generation encodes under it.
+// it encodes under (trained or inherited) once no other generation does.
 fn ivf_drop[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, limits: store.Limits) -> Result[
     bool, store.Error] {
     let mut budget = limits.rows
@@ -983,14 +983,20 @@ fn ivf_drop[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, limits: store
     if budget == 0 {
         return Ok(true)
     }
+    let Some(meta) = store.fetch(tx, v.tables.gens, generation)? else {
+        return Ok(false)
+    }
     let _ = store.delete(mut tx, v.tables.gens, generation)?
-    if let Some(trained) = store.fetch(tx, v.tables.lineages, generation)? {
-        if lineage_in_use(tx, v, generation)? {
-            return Ok(false)
-        }
-        let _ = store.delete(mut tx, v.tables.lineages, generation)?
+    let Some(lineage) = meta.lineage else {
+        return Ok(false)
+    }
+    if lineage_in_use(tx, v, lineage)? {
+        return Ok(false)
+    }
+    if let Some(trained) = store.fetch(tx, v.tables.lineages, lineage)? {
+        let _ = store.delete(mut tx, v.tables.lineages, lineage)?
         for c in 0u64 .. int.widen(trained.clusters) {
-            let _ = store.delete(mut tx, v.tables.rotated, (generation, int.narrow(c)))?
+            let _ = store.delete(mut tx, v.tables.rotated, (lineage, int.narrow(c)))?
         }
     }
     Ok(false)

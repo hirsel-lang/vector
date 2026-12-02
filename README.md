@@ -1,6 +1,9 @@
 # Vector search
 
-`vector@1/vector` finds the rows of a `store` table nearest to a query
+Install this package with `hirsel add github:hirsel-lang/vector`.
+Hirsel 0.4.4 or later supplies `std@1` and `store@1`.
+
+`hirsel.ai/vector@1/vector` finds the rows of a `store` table nearest to a query
 vector. Vectors are `List[i8]` codes. It has two forms. Form A is an exact
 flat scan for small tables, up to about 10,000 rows. Form B is an IVF index
 with RaBitQ codes for larger tables. It is read through a projector and

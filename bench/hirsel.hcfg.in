@@ -1,9 +1,0 @@
-pkg_v1.Package(
-    name: "local/vector_bench",
-    version: "1.0.0",
-    min_hirsel: "0.4.4",
-    charge: ChargeV1,
-    sources: [("main.hirsel", "main"), ("score.hirsel", "score"),
-        ("reference.hirsel", "score")],
-    dependencies: [],
-)

@@ -1,6 +1,8 @@
 pkg_v1.Package(
-    name: "vector",
+    name: "hirsel.ai/vector",
     version: "1.0.0",
+    min_hirsel: "0.4.4",
+    description: Some("Exact and IVF-RaBitQ nearest-neighbor search over Store tables."),
     charge: ChargeV1,
     sources: [
         ("vector.hirsel", "vector"),
@@ -9,7 +11,7 @@ pkg_v1.Package(
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),
-        ("store", Path(package: "store", major: 1, path: "../store", authority: [Dir, Clock, Random, Telemetry, Tasks])),
+        ("store", Toolchain(package: "store", major: 1, authority: [])),
     ],
     tests: Some(Tests(
         sources: [
@@ -17,18 +19,15 @@ pkg_v1.Package(
             ("tests.hirsel", "tests"),
             ("tests-charges.hirsel", "tests"),
             ("tests-tail.hirsel", "tests"),
-            ("bench/score.hirsel", "raw_score"),
-            ("bench/reference.hirsel", "raw_score"),
-            ("bench/score_law.hirsel", "raw_score"),
         ],
         root_limit: Some(67108864),
         grants: [Clock, Random, Tasks],
         runs: [
-            ("vector@1/tests/ivf_tiered_source", TestRun(root_limit: Some(268435456),
+            ("hirsel.ai/vector@1/tests/ivf_tiered_source", TestRun(root_limit: Some(268435456),
                 grant_change: Some(ReplaceDirs([Dir(".")])))),
-            ("vector@1/tests/ivf_tiered_blocks", TestRun(root_limit: Some(268435456),
+            ("hirsel.ai/vector@1/tests/ivf_tiered_blocks", TestRun(root_limit: Some(268435456),
                 grant_change: Some(ReplaceDirs([Dir(".")])))),
-            ("vector@1/tests/ivf_demoted_source", TestRun(root_limit: Some(268435456),
+            ("hirsel.ai/vector@1/tests/ivf_demoted_source", TestRun(root_limit: Some(268435456),
                 grant_change: Some(ReplaceDirs([Dir(".")])))),
         ],
     )),

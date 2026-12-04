@@ -9,6 +9,11 @@ permissions:
   contents: read
 
 jobs:
+  released-toolchain:
+    uses: hirsel-lang/.github/.github/workflows/released-toolchain.yml@main
+    with:
+      package-allow: '{".":"Dir,Clock,Random"}'
+
   laws:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -18,28 +23,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: hirsel-lang/hirsel
-          ref: 1827038d7c83038a4d8fb3879efccf4d62fb4b79
-          path: .ci-toolchain
-          persist-credentials: false
-      - name: Build Hirsel with Store
-        run: |
-          mv .ci-toolchain "$RUNNER_TEMP/hirsel-source"
-          cd "$RUNNER_TEMP/hirsel-source"
-          sudo apt-get update
-          sudo apt-get install -y bubblewrap lld zstd
-          rustup toolchain install --no-self-update
-          cargo fetch --locked
-          python3 tools/buck2/prepare.py --local
-          .buck2/bin/buck2 build -j4 --show-json-output \
-            //:hirsel-toolchain-base //:toolchain-package-store > "$RUNNER_TEMP/hirsel-artifacts.json"
-          prefix="$RUNNER_TEMP/hirsel"
-          mkdir "$prefix"
-          tar -xf "$(jq -er '."root//:hirsel-toolchain-base"' "$RUNNER_TEMP/hirsel-artifacts.json")" -C "$prefix"
-          cp "$(jq -er '."root//:toolchain-package-store"' "$RUNNER_TEMP/hirsel-artifacts.json")" "$prefix/core-packages/"
-          printf '%s\n' "$prefix" >> "$GITHUB_PATH"
+      - uses: hirsel-lang/.github/.github/actions/setup-hirsel-github@c0d19bc1976d1e777f43f163c7fe201866ac9b8c # v0.4.4-pre
       - name: Fetch locked dependencies
         run: hirsel fetch . --locked
       - name: Check packages and run laws

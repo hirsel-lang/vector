@@ -149,8 +149,8 @@ pub fn declare_ivf[K, V](mut d: store.Declare, source: store.Table[K, V], name: 
         extract: extract, ordinal: ordinal, metric: metric, dims: shape.dims, padded: padded,
         clusters: shape.clusters, name: clone(name))
     let fold: store.Fold[Ivf[K, V], K, V, store.Error] = store.Fold(env: clone(v),
-        apply: code.describe(ivf_apply), merge: code.describe(ivf_merge), drop: code.describe(
-        ivf_drop))
+        apply: code.describe(ivf_apply), merge: code.describe(ivf_merge),
+        drop: code.describe(ivf_drop))
     store.projector(mut d, decl, source, Local, fold, store.cadence(), shape.steps) ?=> |e| Store(e)
     Ok(take v)
 }

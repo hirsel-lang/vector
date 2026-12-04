@@ -383,8 +383,8 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
     let mut changed: List[Bytes] = list.new()
     let mut resume: Option[Bytes] = None
     loop {
-        let read = store.read_tail(tx, v.decl, v.source, take resume, store.Limits(rows: READ_ROWS,
-            byte_limit: READ_BYTES)) ?=> |e| Store(e)
+        let read = store.read_tail(tx, v.decl, v.source, take resume,
+            store.Limits(rows: READ_ROWS, byte_limit: READ_BYTES)) ?=> |e| Store(e)
         let Some(take page) = take read else {
             return exact_scan(tx, v, q, k, filter)
         }
@@ -453,8 +453,8 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
             }
         }
         indexed += rows
-        list.push(mut plans, GenPlan(id: generation, at: gi, lineage: of, fills: take fills,
-            rows: rows))
+        list.push(mut plans,
+            GenPlan(id: generation, at: gi, lineage: of, fills: take fills, rows: rows))
     }
     let asked: u64 = int.widen(probes)
     let mut wide = asked
@@ -518,8 +518,8 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
         let mut kept: List[Kept] = list.new()
         let mut sections: List[RefineKey] = list.new()
         let mut lengths: List[u64] = list.new()
-        let mut blocks = store.range(tx, v.tables.scan, Included((generation, c32, 0u32)), Excluded(
-            (generation, c32, block_count))) ?=> |e| Store(e)
+        let mut blocks = store.range(tx, v.tables.scan, Included((generation, c32, 0u32)),
+            Excluded((generation, c32, block_count))) ?=> |e| Store(e)
         for blk in 0u32 .. block_count {
             let Some((block_key, take block)) = (store.next_in(tx, mut blocks) ?=> |e| Store(
                 e)) else {
@@ -596,14 +596,14 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
                 z += (2 * lo - 15) * probe.residual[2 * i] + (2 * hi - 15) * probe.residual[2 * i +
                     1]
             }
-            admit(mut best, r, Est(key: clone(c.key), est: probe.centre + c.base + m * h * to_f64(
-                z)))
+            admit(mut best, r,
+                Est(key: clone(c.key), est: probe.centre + c.base + m * h * to_f64(z)))
         }
     }
     let mut keys: List[K] = list.with_capacity(list.len(best))
     for e in best {
-        list.push(mut keys, std.codec.decode_key(store.key_codec(v.source), e.key) ?=> |x| Store(
-            Decode(x)))
+        list.push(mut keys,
+            std.codec.decode_key(store.key_codec(v.source), e.key) ?=> |x| Store(Decode(x)))
     }
     let rows = store.fetch_many(tx, v.source, keys) ?=> |e| Store(e)
     for i in 0u64 .. list.len(keys) {

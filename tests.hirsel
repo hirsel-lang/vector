@@ -22,8 +22,8 @@ fn row_ordinal(key: u64) -> u64 {
 
 fn open_points(clock: Clock, random: Random, metric: vector.Metric) -> (store.Db, Points,
     Near) waits {
-    let mut db = result.unwrap(store.memory(clock, random, store.writer_opening(Memory,
-        1074790400u64, store.default_settings())))
+    let mut db = result.unwrap(store.memory(clock, random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings())))
     let mut d = result.unwrap(store.declare(db, Migrate))
     let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
     let mut decl = result.unwrap(store.declare_table(mut d, "points", std.codec.key_u64(), codes))
@@ -58,8 +58,8 @@ fn run_query(mut db: store.Db, points: Points, near: Near, take steps: List[Step
 
 fn look_query(db: store.Db, near: Near, q: List[i8], k: u64) -> Found waits {
     let read_handle = result.unwrap(store.reader(db, 0u64))
-    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(
-        near), store.copy_env(q), k), fn(tx, input) -> Found {
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
+        (store.copy_env(near), store.copy_env(q), k), fn(tx, input) -> Found {
         vector.query(tx, input.0, input.1, input.2, Every)
     }))
     match take looked {
@@ -141,7 +141,7 @@ fn draw(mut state: u64) -> u64 {
 
 fn draw_code(mut state: u64) -> List[i8] {
     let mut c: List[i8] = list.new()
-    let values: Inline[i8, 5] =[-2, -1, 0, 1, 2]
+    let values: Inline[i8, 5] = [-2, -1, 0, 1, 2]
     for _ in 0u64 .. DIMS {
         list.push(mut c, values[draw(mut state) % 5])
     }
@@ -242,7 +242,7 @@ fn history(clock: Clock, random: Random, metric: vector.Metric, seed: u64, mut t
 @test
 fn exact_top_k(clock: Clock, random: Random) -> Result[(), ()] waits {
     let mut tally = Tally(straddles: 0, not_ready: 0, queries: 0)
-    let metrics: Inline[vector.Metric, 2] =[Dot, L2]
+    let metrics: Inline[vector.Metric, 2] = [Dot, L2]
     for metric in metrics {
         for seed in 0u64 .. 6 {
             history(clock, random, metric, seed * 7919 + 1, mut tally)
@@ -292,12 +292,12 @@ fn extremes(clock: Clock, random: Random) -> Result[(), ()] waits {
     // 2 * -16256 + 2 * 16384 and 0; L2 is 4 * 255², 0, 2 * 255² and 4 * 128².
     let (take dot_db, dot_points, dot_near) = open_points(clock, random, Dot)
     let mut db = take dot_db
-    expect_keys(run_query(mut db, dot_points, dot_near, clone(steps), q, 9),[2, 3, 4, 1],[65536,
+    expect_keys(run_query(mut db, dot_points, dot_near, clone(steps), q, 9), [2, 3, 4, 1], [65536,
         256, 0, -65024])
     result.unwrap(store.close(take db))
     let (take l2_db, l2_points, l2_near) = open_points(clock, random, L2)
     db = take l2_db
-    expect_keys(run_query(mut db, l2_points, l2_near, take steps, q, 4),[2, 4, 3, 1],[0, -65536,
+    expect_keys(run_query(mut db, l2_points, l2_near, take steps, q, 4), [2, 4, 3, 1], [0, -65536,
         -130050, -260100])
     let mut short: List[i8] = list.new()
     list.push(mut short, 1)
@@ -340,8 +340,8 @@ type Model = List[Option[List[i8]]]
 
 fn open_far(clock: Clock, random: Random, metric: vector.Metric, ordinal: StaticFn[fn(u64) -> u64],
     shape: vector.Shape) -> (store.Db, Points, Near, Far) waits {
-    let mut db = result.unwrap(store.memory(clock, random, store.writer_opening(Memory,
-        1074790400u64, store.default_settings())))
+    let mut db = result.unwrap(store.memory(clock, random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings())))
     let (points, take near, take far) = bind_far(mut db, Migrate, metric, ordinal, shape)
     (take db, points, take near, take far)
 }
@@ -351,11 +351,11 @@ fn bind_far(mut db: store.Db, mode: store.Mode, metric: vector.Metric, ordinal: 
     let mut d = result.unwrap(store.declare(db, mode))
     let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
     let mut decl = result.unwrap(store.declare_table(mut d, "points", std.codec.key_u64(), codes))
-    let near = result.unwrap(vector.declare(mut d, mut decl, "near", metric, code.describe(
-        row_code), ordinal))
+    let near = result.unwrap(
+        vector.declare(mut d, mut decl, "near", metric, code.describe(row_code), ordinal))
     let points = result.unwrap(store.finish(mut d, take decl))
-    let far = result.unwrap(vector.declare_ivf(mut d, points, "far", metric, code.describe(
-        row_code), ordinal, shape))
+    let far = result.unwrap(
+        vector.declare_ivf(mut d, points, "far", metric, code.describe(row_code), ordinal, shape))
     let _ = result.unwrap(store.seal(mut db, take d))
     (points, take near, take far)
 }
@@ -473,8 +473,8 @@ fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tier
     let mut reopened = result.unwrap(store.open(tasks, directory, clock, random, options))
     let (reopened_points, _, take reopened_far) = bind_far(mut reopened, Open, L2, ordinal,
         recall_shape())
-    equal_ivf(ivf_disk_result(reopened, reopened_far, q), far_look(memory, memory_far, q, IVF_K,
-        16))
+    equal_ivf(ivf_disk_result(reopened, reopened_far, q),
+        far_look(memory, memory_far, q, IVF_K, 16))
     let mut staged: List[Step] = list.new()
     list.push(mut staged, Delete(137))
     list.push(mut staged, Put(389, clone(q)))
@@ -504,8 +504,8 @@ fn ivf_tiered_blocks(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Resu
 fn settle(mut db: store.Db, far: Far) -> u64 waits {
     let mut merged = 0u64
     for _ in 0u64 .. 4096 {
-        match store.project_step(mut db, vector.ivf_name(far), store.Limits(rows: 256,
-            byte_limit: 16777216)) {
+        match store.project_step(mut db, vector.ivf_name(far),
+            store.Limits(rows: 256, byte_limit: 16777216)) {
             Ok(Idle) => return merged,
             Ok(Merged(_)) => {
                 merged += 1
@@ -686,7 +686,7 @@ fn refinement_sections(clock: Clock, random: Random) waits {
     }
     // The nearest keys straddle a refinement boundary and a block
     // boundary, and include the last slot of a partial section.
-    let nearest: Inline[u64, 5] =[7, 8, 31, 32, 68]
+    let nearest: Inline[u64, 5] = [7, 8, 31, 32, 68]
     let mut steps: List[Step] = list.new()
     for key in 0u64 .. 69 {
         let raw: List[i8] = if key == 7 || key == 8 || key == 31 || key == 32 || key == 68 {
@@ -721,10 +721,10 @@ fn refinement_sections(clock: Clock, random: Random) waits {
 fn ivf_recall(clock: Clock, random: Random) -> Result[(), ()] waits {
     ordered_import(clock, random)
     refinement_sections(clock, random)
-    let metrics: Inline[vector.Metric, 2] =[L2, Dot]
+    let metrics: Inline[vector.Metric, 2] = [L2, Dot]
     for metric in metrics {
-        let (take opened, points, near, far) = open_far(clock, random, metric, code.describe(
-            row_ordinal), recall_shape())
+        let (take opened, points, near, far) = open_far(clock, random, metric,
+            code.describe(row_ordinal), recall_shape())
         let mut db = take opened
         let mut model: Model = list.new()
         for _ in 0u64 .. IVF_ROWS + 64 {
@@ -796,8 +796,9 @@ fn table_id(db: store.Db, name: String) -> u32 {
 fn probed_look(db: store.Db, near: Near, far: Far, scan: u32, q: List[i8], probes: u32) -> (List[
     vector.Hit[u64]], List[vector.Hit[u64]], u64) waits {
     let read_handle = result.unwrap(store.reader(db, 0u64))
-    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(
-        near), store.copy_env(far), store.copy_env(q), probes), fn(tx, input) -> (Found, Found) {
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
+        (store.copy_env(near), store.copy_env(far), store.copy_env(q), probes), fn(tx, input) -> (
+        Found, Found) {
         (vector.query(tx, input.0, input.2, IVF_K, Every), vector.query_ivf(tx, input.1, input.2,
             IVF_K, input.3, Every))
     }))
@@ -1130,9 +1131,9 @@ fn both_run(mut db: store.Db, points: Points, near: Near, far: Far, take steps: 
 fn both_look(db: store.Db, near: Near, far: Far, q: List[i8], k: u64, filter: vector.Filter) -> (
     Both, Both) waits {
     let read_handle = result.unwrap(store.reader(db, 0u64))
-    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(
-        near), store.copy_env(far), store.copy_env(q), k, store.copy_env(filter)), fn(tx, input) ->
-        (Both, Both) {
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
+        (store.copy_env(near), store.copy_env(far), store.copy_env(q), k, store.copy_env(filter)),
+        fn(tx, input) -> (Both, Both) {
         both_queries(tx, input.0, input.1, input.2, input.3, input.4)
     }))
     match take looked {
@@ -1200,7 +1201,7 @@ fn law_case(take answers: (Both, Both), bits: std.bitset.BitSet, k: u64) -> bool
 // had a row outside the filter in the unfiltered top k.
 fn pf_state(db: store.Db, near: Near, far: Far) -> u64 waits {
     let mut outside = 0u64
-    let ks: Inline[u64, 2] =[4, 10]
+    let ks: Inline[u64, 2] = [4, 10]
     for i in 0u64 .. 4 {
         let q = far_query(i)
         for k in ks {
@@ -1225,9 +1226,9 @@ const SEL_K: u64 = 10
 fn probe_look(db: store.Db, near: Near, far: Far, q: List[i8], filter: vector.Filter) -> (List[
     vector.Hit[u64]], List[vector.Hit[u64]]) waits {
     let read_handle = result.unwrap(store.reader(db, 0u64))
-    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(
-        near), store.copy_env(far), store.copy_env(q), store.copy_env(filter)), fn(tx, input) -> (
-        Found, Found) {
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
+        (store.copy_env(near), store.copy_env(far), store.copy_env(q), store.copy_env(filter)), fn(
+        tx, input) -> (Found, Found) {
         (vector.query(tx, input.0, input.2, PF_ALL, input.3), vector.query_ivf(tx, input.1, input.2,
             SEL_K, SEL_PROBES, input.3))
     }))
@@ -1242,8 +1243,8 @@ fn probe_look(db: store.Db, near: Near, far: Far, q: List[i8], filter: vector.Fi
 // How many Store reads form B makes for a filter with no bit set.
 fn empty_filter_reads(db: store.Db, far: Far, q: List[i8]) -> u64 waits {
     let read_handle = result.unwrap(store.reader(db, 0u64))
-    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None, (store.copy_env(
-        far), store.copy_env(q)), fn(tx, input) -> Found {
+    let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
+        (store.copy_env(far), store.copy_env(q)), fn(tx, input) -> Found {
         vector.query_ivf(tx, input.0, input.1, SEL_K, SEL_PROBES, Only(std.bitset.new(PF_BITS)))
     }))
     let Seen(take seen) = take looked else {
@@ -1329,7 +1330,7 @@ fn selective_case(a: List[vector.Hit[u64]], b: List[vector.Hit[u64]], count: u64
 // + kind.
 fn selective_probes(db: store.Db, near: Near, far: Far, mut found: List[u64], mut wanted: List[
     u64]) waits {
-    let divisors: Inline[u64, 4] =[4, 10, 100, 1000]
+    let divisors: Inline[u64, 4] = [4, 10, 100, 1000]
     for i in 0u64 .. 4 {
         let q = far_query(i)
         if empty_filter_reads(db, far, q) != 0 {
@@ -1365,7 +1366,7 @@ fn selective_probes(db: store.Db, near: Near, far: Far, mut found: List[u64], mu
 /// removed; form A's exhaustive filtered list for the two-probe cases.
 @test
 fn prefilter(clock: Clock, random: Random) -> Result[(), ()] waits {
-    let metrics: Inline[vector.Metric, 2] =[L2, Dot]
+    let metrics: Inline[vector.Metric, 2] = [L2, Dot]
     let mut outside = 0u64
     let mut found: List[u64] = list.new()
     let mut wanted: List[u64] = list.new()

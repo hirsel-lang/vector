@@ -637,26 +637,38 @@ fn append[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, take key: Bytes
     store.put(mut tx, v.tables.mentions, (generation, key), At(take raw))
 }
 
-// The fold's apply: a put encodes the row into the generation; a delete is
-// a mask. A key a generation already mentions is left as it is, so a rerun
-// changes nothing.
-// Returns the postings it wrote (TEND-3): one code for a present row, none
-// for a mask or a key the generation already mentions.
-fn ivf_apply[K, V](mut tx: store.Tx, v: Ivf[K, V], delta: store.Delta[K, V]) -> Result[u64,
+// The fold's apply: each put of the page encodes its row into the
+// generation; a delete is a mask. A key a generation already mentions is
+// left as it is, so a rerun changes nothing. Each change's postings count
+// toward the page's postings limit (TEND-3): one code for a present row,
+// none for a mask or a key the generation already mentions. The page reads
+// the generation's lineage once, at its first present row.
+fn ivf_apply[K, V](mut tx: store.Tx, v: Ivf[K, V], mut page: store.FoldPage[K, V]) -> Result[(),
     store.Error] {
-    let key = key_bytes(v, delta.key)
-    if let Some(_) = store.fetch(tx, v.tables.mentions, (delta.generation, clone(key)))? {
-        return Ok(0)
+    let rotation = rotation_signs(v.padded)
+    let mut lineage: Option[Trained] = None
+    let mut written = 0u64
+    while let Some(delta) = store.next_change(mut page, written)? {
+        let key = key_bytes(v, delta.key)
+        if let Some(_) = store.fetch(tx, v.tables.mentions, (delta.generation, clone(key)))? {
+            continue
+        }
+        let Some(value) = view delta.value else {
+            store.put(mut tx, v.tables.mentions, (delta.generation, take key), Masked)?
+            continue
+        }
+        let raw = ivf_code(v, delta.key, value)?
+        if let None = lineage {
+            lineage = Some(generation_lineage(mut tx, v, delta.generation)?)
+        }
+        let Some(t) = view lineage else {
+            return Error(MigrationFault)
+        }
+        let e = encode(t, v.metric, v.dims, v.padded, rotation, raw)
+        append(mut tx, v, delta.generation, take key, take raw, take e)?
+        written += 1
     }
-    let Some(value) = view delta.value else {
-        store.put(mut tx, v.tables.mentions, (delta.generation, take key), Masked)?
-        return Ok(0)
-    }
-    let raw = ivf_code(v, delta.key, value)?
-    let t = generation_lineage(mut tx, v, delta.generation)?
-    let e = encode(t, v.metric, v.dims, v.padded, rotation_signs(v.padded), raw)
-    append(mut tx, v, delta.generation, take key, take raw, take e)?
-    Ok(1)
+    Ok(())
 }
 
 // ---- Re-clustering at merge. A merge from the oldest generation folds
@@ -886,20 +898,22 @@ fn ivf_merge[K, V](mut tx: store.Tx, v: Ivf[K, V], merge: store.Merge, limits: s
     }
     let t = merge_lineage(mut tx, v, merge)?
     let rotation = rotation_signs(v.padded)
-    let last = store.merge_generations(mut tx, v.tables.mentions, merge.inputs, start, limits.rows,
-        scoped fn(mut out: store.Tx, key: Bytes, take mention: Mention) -> Result[(), store.Error] {
+    let last = store.merge_generations(mut tx, v.tables.mentions, merge.inputs, start, limits,
+        scoped fn(mut out: store.Tx, key: Bytes, take mention: Mention) -> Result[u64, store.Error] {
         if let Some(_) = store.fetch(out, v.tables.mentions, (merge.into, clone(key)))? {
-            return Ok(())
+            return Ok(0)
         }
         match take mention {
             At(take raw) => {
                 let e = encode(t, v.metric, v.dims, v.padded, rotation, raw)
-                append(mut out, v, merge.into, clone(key), take raw, take e)
+                append(mut out, v, merge.into, clone(key), take raw, take e)?
+                Ok(1)
             },
-            Masked => if merge.masks {
-                store.put(mut out, v.tables.mentions, (merge.into, clone(key)), Masked)
-            } else {
-                Ok(())
+            Masked => {
+                if merge.masks {
+                    store.put(mut out, v.tables.mentions, (merge.into, clone(key)), Masked)?
+                }
+                Ok(0)
             },
         }
     })?

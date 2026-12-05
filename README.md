@@ -106,7 +106,7 @@ a projection `name` (its tables are `name.scan_blocks`, `.refine`,
 `.mentions`, `.fill`, `.gens`, `.lineages` and `.rotated`) and registers its projector. The
 store's head steps it as `store.tend(mut db, limits)` quanta (STORE-SPEC §11.12a), and a
 program without a runner calls `tend` itself until `store.idle(debt)`. A present row writes
-one posting toward `limits.postings`.
+one posting toward `limits.postings`, in a fold page and a merge page alike.
 
 The projector folds the source into immutable generations (STORE-SPEC
 §1.14). A generation encodes each row once:

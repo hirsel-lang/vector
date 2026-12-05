@@ -20,8 +20,8 @@ pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), 
             list.push(mut inputs, 2u32)
             let page = store.Merge(inputs: take inputs, into: 3, masks: true,
                 resume: Some(b"a\x00"))
-            if ivf_merge(mut tx, env, page, store.Limits(rows: 1, byte_limit: 4096, postings: 4096))? != Some(
-                b"a\x00\x00") {
+            let limits = store.Limits(rows: 1, byte_limit: 4096, postings: 4096)
+            if ivf_merge(mut tx, env, page, limits)? != Some(b"a\x00\x00") {
                 fail("IVF merge skipped the saved successor")
             }
             if store.fetch(tx, env.tables.fill, (3u32, 0u32))? != Some(1u32) {

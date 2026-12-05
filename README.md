@@ -104,8 +104,9 @@ trains `clusters` centroids, and every commit that folds rows is bounded at
 least 8), or 0 clusters are refused with `Shape(shape)`. The call declares
 a projection `name` (its tables are `name.scan_blocks`, `.refine`,
 `.mentions`, `.fill`, `.gens`, `.lineages` and `.rotated`) and registers its projector. The
-store's head steps it, and `store.project_step(mut db,
-vector.ivf_name(v), limits)` runs the same step.
+store's head steps it as `store.tend(mut db, limits)` quanta (STORE-SPEC §11.12a), and a
+program without a runner calls `tend` itself until `store.idle(debt)`. A present row writes
+one posting toward `limits.postings`.
 
 The projector folds the source into immutable generations (STORE-SPEC
 §1.14). A generation encodes each row once:

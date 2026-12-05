@@ -155,7 +155,7 @@ pub fn declare_ivf[K, V](mut d: store.Declare, source: store.Table[K, V], name: 
     Ok(take v)
 }
 
-// The projection's name, for store.rebuild and store.project_step.
+// The projection's name, for store.rebuild and a tend quantum's `Projected`.
 pub fn ivf_name[K, V](v: Ivf[K, V]) -> String {
     clone(v.name)
 }
@@ -640,19 +640,23 @@ fn append[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, take key: Bytes
 // The fold's apply: a put encodes the row into the generation; a delete is
 // a mask. A key a generation already mentions is left as it is, so a rerun
 // changes nothing.
-fn ivf_apply[K, V](mut tx: store.Tx, v: Ivf[K, V], delta: store.Delta[K, V]) -> Result[(),
+// Returns the postings it wrote (TEND-3): one code for a present row, none
+// for a mask or a key the generation already mentions.
+fn ivf_apply[K, V](mut tx: store.Tx, v: Ivf[K, V], delta: store.Delta[K, V]) -> Result[u64,
     store.Error] {
     let key = key_bytes(v, delta.key)
     if let Some(_) = store.fetch(tx, v.tables.mentions, (delta.generation, clone(key)))? {
-        return Ok(())
+        return Ok(0)
     }
     let Some(value) = view delta.value else {
-        return store.put(mut tx, v.tables.mentions, (delta.generation, take key), Masked)
+        store.put(mut tx, v.tables.mentions, (delta.generation, take key), Masked)?
+        return Ok(0)
     }
     let raw = ivf_code(v, delta.key, value)?
     let t = generation_lineage(mut tx, v, delta.generation)?
     let e = encode(t, v.metric, v.dims, v.padded, rotation_signs(v.padded), raw)
-    append(mut tx, v, delta.generation, take key, take raw, take e)
+    append(mut tx, v, delta.generation, take key, take raw, take e)?
+    Ok(1)
 }
 
 // ---- Re-clustering at merge. A merge from the oldest generation folds

@@ -20,7 +20,7 @@ pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), 
             list.push(mut inputs, 2u32)
             let page = store.Merge(inputs: take inputs, into: 3, masks: true,
                 resume: Some(b"a\x00"))
-            if ivf_merge(mut tx, env, page, store.Limits(rows: 1, byte_limit: 4096))? != Some(
+            if ivf_merge(mut tx, env, page, store.Limits(rows: 1, byte_limit: 4096, postings: 4096))? != Some(
                 b"a\x00\x00") {
                 fail("IVF merge skipped the saved successor")
             }
@@ -50,7 +50,7 @@ pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), 
 // The largest fill of any cluster of the published generations, and the
 // rows they index.
 pub fn ivf_fill_bound[K, V](db: store.Db, v: Ivf[K, V]) -> Result[(u64, u64), store.Error] waits {
-    let reader = store.reader(db, 0u64)?
+    let reader = store.reader(db)?
     let looked = store.look(reader, store.snapshot(db), None, store.copy_env(v), fn(tx, env) ->
         Result[(u64, u64), store.Error] {
         let row = store.projection_row(tx, env.decl)?
@@ -78,7 +78,7 @@ pub fn ivf_fill_bound[K, V](db: store.Db, v: Ivf[K, V]) -> Result[(u64, u64), st
 // name, sorted and distinct.
 pub fn ivf_lineage_audit[K, V](db: store.Db, v: Ivf[K, V]) -> Result[(List[(u32, u64)], List[(u32,
     u64)], List[u32]), store.Error] waits {
-    let reader = store.reader(db, 0u64)?
+    let reader = store.reader(db)?
     let looked = store.look(reader, store.snapshot(db), None, store.copy_env(v), fn(tx, env) ->
         Result[(List[(u32, u64)], List[(u32, u64)], List[u32]), store.Error] {
         let mut stored: List[(u32, u64)] = list.new()

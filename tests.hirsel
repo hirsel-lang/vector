@@ -57,7 +57,7 @@ fn run_query(mut db: store.Db, points: Points, near: Near, take steps: List[Step
 }
 
 fn look_query(db: store.Db, near: Near, q: List[i8], k: u64) -> Found waits {
-    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let read_handle = result.unwrap(store.reader(db))
     let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
         (store.copy_env(near), store.copy_env(q), k), fn(tx, input) -> Found {
         vector.query(tx, input.0, input.1, input.2, Every)
@@ -386,7 +386,7 @@ fn far_run(mut db: store.Db, points: Points, far: Far, take steps: List[Step], q
 }
 
 fn far_look(db: store.Db, far: Far, q: List[i8], k: u64, probes: u32) -> Found waits {
-    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let read_handle = result.unwrap(store.reader(db))
     far_read(read_handle, store.snapshot(db), None, far, q, k, probes)
 }
 
@@ -403,7 +403,7 @@ fn far_read(reader: store.Reader, s: store.Snapshot, steps: Option[u64], far: Fa
 }
 
 fn ivf_disk_result(db: store.Db, far: Far, q: List[i8]) -> Found waits {
-    let reader = result.unwrap(store.reader(db, store.VALUE_LIMIT + 1048576))
+    let reader = result.unwrap(store.reader(db))
     far_read(reader, store.snapshot(db), Some(recall_shape().steps), far, q, IVF_K, 16)
 }
 
@@ -500,21 +500,25 @@ fn ivf_tiered_blocks(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Resu
     Ok(())
 }
 
-// Steps the projector until it is idle, and counts the merges it made.
+// Tends the store until its debt is idle, and counts the merges the IVF
+// projector made.
 fn settle(mut db: store.Db, far: Far) -> u64 waits {
     let mut merged = 0u64
     for _ in 0u64 .. 4096 {
-        match store.project_step(mut db, vector.ivf_name(far),
-            store.Limits(rows: 256, byte_limit: 16777216)) {
-            Ok(Idle) => return merged,
-            Ok(Merged(_)) => {
+        let Ok(debt) = store.tend(mut db, store.Limits(rows: 256, byte_limit: 16777216,
+            postings: 4096)) else {
+            fail("ivf law: a tend quantum failed")
+        }
+        if let Projected(name, Merged(_)) = view debt.did {
+            if name == vector.ivf_name(far) {
                 merged += 1
-            },
-            Ok(_) => (),
-            Error(_) => fail("ivf law: a projector step failed"),
+            }
+        }
+        if store.idle(debt) {
+            return merged
         }
     }
-    fail("ivf law: the projector never went idle")
+    fail("ivf law: the store never went idle")
 }
 
 fn centre(c: u64) -> List[i8] {
@@ -795,7 +799,7 @@ fn table_id(db: store.Db, name: String) -> u32 {
 // clusters form B probed.
 fn probed_look(db: store.Db, near: Near, far: Far, scan: u32, q: List[i8], probes: u32) -> (List[
     vector.Hit[u64]], List[vector.Hit[u64]], u64) waits {
-    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let read_handle = result.unwrap(store.reader(db))
     let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
         (store.copy_env(near), store.copy_env(far), store.copy_env(q), probes), fn(tx, input) -> (
         Found, Found) {
@@ -1130,7 +1134,7 @@ fn both_run(mut db: store.Db, points: Points, near: Near, far: Far, take steps: 
 
 fn both_look(db: store.Db, near: Near, far: Far, q: List[i8], k: u64, filter: vector.Filter) -> (
     Both, Both) waits {
-    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let read_handle = result.unwrap(store.reader(db))
     let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
         (store.copy_env(near), store.copy_env(far), store.copy_env(q), k, store.copy_env(filter)),
         fn(tx, input) -> (Both, Both) {
@@ -1225,7 +1229,7 @@ const SEL_K: u64 = 10
 // SEL_PROBES under it, on one look.
 fn probe_look(db: store.Db, near: Near, far: Far, q: List[i8], filter: vector.Filter) -> (List[
     vector.Hit[u64]], List[vector.Hit[u64]]) waits {
-    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let read_handle = result.unwrap(store.reader(db))
     let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
         (store.copy_env(near), store.copy_env(far), store.copy_env(q), store.copy_env(filter)), fn(
         tx, input) -> (Found, Found) {
@@ -1242,7 +1246,7 @@ fn probe_look(db: store.Db, near: Near, far: Far, q: List[i8], filter: vector.Fi
 
 // How many Store reads form B makes for a filter with no bit set.
 fn empty_filter_reads(db: store.Db, far: Far, q: List[i8]) -> u64 waits {
-    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let read_handle = result.unwrap(store.reader(db))
     let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
         (store.copy_env(far), store.copy_env(q)), fn(tx, input) -> Found {
         vector.query_ivf(tx, input.0, input.1, SEL_K, SEL_PROBES, Only(std.bitset.new(PF_BITS)))

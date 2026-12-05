@@ -384,7 +384,7 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
     let mut resume: Option[Bytes] = None
     loop {
         let read = store.read_tail(tx, v.decl, v.source, take resume,
-            store.Limits(rows: READ_ROWS, byte_limit: READ_BYTES)) ?=> |e| Store(e)
+            store.Limits(rows: READ_ROWS, byte_limit: READ_BYTES, postings: 4096)) ?=> |e| Store(e)
         let Some(take page) = take read else {
             return exact_scan(tx, v, q, k, filter)
         }

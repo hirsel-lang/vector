@@ -38,7 +38,7 @@ fn copying_keep(mut best: List[vector.Hit[u64]], k: u64, take hit: vector.Hit[u6
 // One look that runs the copying scan or `vector.query` under `bound steps limit`.
 fn charged(db: store.Db, near: Near, metric: vector.Metric, q: List[i8], k: u64, limit: u64,
     copying: bool) -> Result[Found, OutOfTime] waits {
-    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let read_handle = result.unwrap(store.reader(db))
     let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
         (store.copy_env(near), store.copy_env(metric), store.copy_env(q), k, limit, copying), fn(tx,
         input) -> Result[Found, OutOfTime] {
@@ -179,7 +179,7 @@ fn reads_table(r: store.Read, id: u32) -> bool {
 // the refinement table.
 fn refine_look(db: store.Db, near: Near, far: Far, refine: u32, q: List[i8], k: u64,
     filter: vector.Filter) -> (List[vector.Hit[u64]], List[vector.Hit[u64]], u64) waits {
-    let read_handle = result.unwrap(store.reader(db, 0u64))
+    let read_handle = result.unwrap(store.reader(db))
     let looked = result.unwrap(store.look(read_handle, store.snapshot(db), None,
         (store.copy_env(near), store.copy_env(far), store.copy_env(q), k, store.copy_env(filter)),
         fn(tx, input) -> (Found, Found) {

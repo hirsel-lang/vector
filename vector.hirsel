@@ -44,9 +44,14 @@ fn every_row[K, V](_key: K, _value: V) -> Result[List[()], Capacity] {
     Ok(take keys)
 }
 
-pub fn declare[K, V](mut d: store.Declare, mut t: store.TableDecl[K, V], name: String,
-    metric: Metric, extract: StaticFn[fn(K, V) -> Result[List[i8], Capacity]], ordinal: StaticFn[fn(
-    K) -> u64]) -> Result[Vectors[K, V], store.Error] {
+pub fn declare[K, V](
+    mut d: store.Declare,
+    mut t: store.TableDecl[K, V],
+    name: String,
+    metric: Metric,
+    extract: StaticFn[fn(K, V) -> Result[List[i8], Capacity]],
+    ordinal: StaticFn[fn(K) -> u64],
+) -> Result[Vectors[K, V], store.Error] {
     let keys: StaticFn[fn(K, V) -> Result[List[()], Capacity]] = code.describe(every_row)
     let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
     let index = store.covering(mut d, mut t, name, Many, keys, std.codec.key_of(), extract, codes)?
@@ -121,8 +126,13 @@ fn keep[K](mut best: List[Hit[K]], k: u64, take hit: Hit[K]) {
 // order. Every allowed row's code must have the query's length; one that
 // does not refuses the query with Dimensions(query length, code length). A
 // row outside the filter is skipped before its code is checked or scored.
-pub fn query[K, V](tx: store.Tx, v: Vectors[K, V], q: List[i8], k: u64, filter: Filter) -> Result[
-    List[Hit[K]], Error] {
+pub fn query[K, V](
+    tx: store.Tx,
+    v: Vectors[K, V],
+    q: List[i8],
+    k: u64,
+    filter: Filter,
+) -> Result[List[Hit[K]], Error] {
     let mut best: List[Hit[K]] = list.new()
     let mut entries = store.entries(tx, v.index, Unbounded, Unbounded) ?=> |e| Store(e)
     if k == 0 {
@@ -131,35 +141,42 @@ pub fn query[K, V](tx: store.Tx, v: Vectors[K, V], q: List[i8], k: u64, filter: 
     let width = list.len(q)
     // Store lends each current-schema code from the page; a hit is copied out only when
     // it would enter the top k.
-    while let Some(step) = (store.next_i8_entry(mut entries, scoped fn(take key: K,
-        code: store.I8Code) -> Result[Option[Hit[K]], Error] {
-        if let Only(_) = filter {
-            if !allows(filter, v.ordinal, key) {
-                return Ok(None)
-            }
-        }
-        let total = match code {
-            Lent(raw) => {
-                let actual = list.len(raw)
-                if actual != width {
-                    return Error(Dimensions(width, actual))
+    while let Some(
+        step,
+    ) = (
+        store.next_i8_entry(
+            mut entries,
+            scoped fn(take key: K, code: store.I8Code) -> Result[Option[Hit[K]], Error] {
+                if let Only(_) = filter {
+                    if !allows(filter, v.ordinal, key) {
+                        return Ok(None)
+                    }
                 }
-                score_lent(v.metric, q, raw)
-            },
-            Owned(owned) => {
-                let actual = list.len(owned)
-                if actual != width {
-                    return Error(Dimensions(width, actual))
+                let total = match code {
+                    Lent(raw) => {
+                        let actual = list.len(raw)
+                        if actual != width {
+                            return Error(Dimensions(width, actual))
+                        }
+                        score_lent(v.metric, q, raw)
+                    },
+                    Owned(owned) => {
+                        let actual = list.len(owned)
+                        if actual != width {
+                            return Error(Dimensions(width, actual))
+                        }
+                        score(v.metric, q, owned)
+                    },
                 }
-                score(v.metric, q, owned)
+                let count = list.len(best)
+                if count == k && best[count - 1].score >= total {
+                    return Ok(None)
+                }
+                Ok(Some(Hit(key: take key, score: total)))
             },
-        }
-        let count = list.len(best)
-        if count == k && best[count - 1].score >= total {
-            return Ok(None)
-        }
-        Ok(Some(Hit(key: take key, score: total)))
-    }) ?=> |e| Store(e)) {
+        )
+            ?=> |e| Store(e)
+    ) {
         if let Some(take hit) = step? {
             keep(mut best, k, take hit)
         }

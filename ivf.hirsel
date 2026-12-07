@@ -107,8 +107,13 @@ fn padded_dims(dims: u64) -> u64 {
     p
 }
 
-fn sub_table[K, V](mut d: store.Declare, name: String, suffix: String, take key: std.codec.Key[K],
-    take value: std.codec.Codec[V]) -> Result[store.Table[K, V], store.Error] {
+fn sub_table[K, V](
+    mut d: store.Declare,
+    name: String,
+    suffix: String,
+    take key: std.codec.Key[K],
+    take value: std.codec.Codec[V],
+) -> Result[store.Table[K, V], store.Error] {
     let mut full: String = clone(name)
     string.push(mut full, suffix)
     let decl = store.declare_table(mut d, full, take key, take value)?
@@ -121,36 +126,83 @@ fn sub_table[K, V](mut d: store.Declare, name: String, suffix: String, take key:
 // row's position in a query's prefilter bitset. Every commit that
 // folds rows is bounded at `shape.steps`, the training commit included; a
 // fold that overruns it stops, and the store's head turns the projector off.
-pub fn declare_ivf[K, V](mut d: store.Declare, source: store.Table[K, V], name: String,
-    metric: Metric, extract: StaticFn[fn(K, V) -> Result[List[i8], Capacity]], ordinal: StaticFn[fn(
-    K) -> u64], shape: Shape) -> Result[Ivf[K, V], Error] {
+pub fn declare_ivf[K, V](
+    mut d: store.Declare,
+    source: store.Table[K, V],
+    name: String,
+    metric: Metric,
+    extract: StaticFn[fn(K, V) -> Result[List[i8], Capacity]],
+    ordinal: StaticFn[fn(K) -> u64],
+    shape: Shape,
+) -> Result[Ivf[K, V], Error] {
     if shape.dims == 0 || padded_dims(shape.dims) > MAX_PADDED || shape.clusters == 0 {
         return Error(Shape(shape))
     }
     let padded = padded_dims(shape.dims)
     let decl = store.projection(mut d, name) ?=> |e| Store(e)
-    let scan: store.Table[ScanKey, Block] = sub_table(mut d, name, ".scan_blocks",
-        std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
-    let refine: store.Table[RefineKey, PackedCodes] = sub_table(mut d, name, ".refine",
-        std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
-    let mentions: store.Table[(u32, Bytes), Mention] = sub_table(mut d, name, ".mentions",
-        std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
-    let fill: store.Table[(u32, u32), u32] = sub_table(mut d, name, ".fill", std.codec.key_of(),
-        std.codec.of()) ?=> |e| Store(e)
-    let gens: store.Table[u32, GenMeta] = sub_table(mut d, name, ".gens", std.codec.key_u32(),
-        std.codec.of()) ?=> |e| Store(e)
-    let lineages: store.Table[u32, Lineage] = sub_table(mut d, name, ".lineages",
-        std.codec.key_u32(), std.codec.of()) ?=> |e| Store(e)
-    let rotated: store.Table[(u32, u32), List[i64]] = sub_table(mut d, name, ".rotated",
-        std.codec.key_of(), std.codec.of_list()) ?=> |e| Store(e)
-    let tables = IvfTables(scan: take scan, refine: take refine, mentions: take mentions,
-        fill: take fill, gens: take gens, lineages: take lineages, rotated: take rotated)
-    let v: Ivf[K, V] = Ivf(tables: take tables, source: clone(source), decl: clone(decl),
-        extract: extract, ordinal: ordinal, metric: metric, dims: shape.dims, padded: padded,
-        clusters: shape.clusters, name: clone(name))
-    let fold: store.Fold[Ivf[K, V], K, V, store.Error] = store.Fold(env: clone(v),
-        apply: code.describe(ivf_apply), merge: code.describe(ivf_merge),
-        drop: code.describe(ivf_drop))
+    let scan: store.Table[
+        ScanKey,
+        Block,
+    ] = sub_table(mut d, name, ".scan_blocks", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
+    let refine: store.Table[
+        RefineKey,
+        PackedCodes,
+    ] = sub_table(mut d, name, ".refine", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
+    let mentions: store.Table[
+        (u32, Bytes),
+        Mention,
+    ] = sub_table(mut d, name, ".mentions", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
+    let fill: store.Table[
+        (u32, u32),
+        u32,
+    ] = sub_table(mut d, name, ".fill", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
+    let gens: store.Table[
+        u32,
+        GenMeta,
+    ] = sub_table(mut d, name, ".gens", std.codec.key_u32(), std.codec.of()) ?=> |e| Store(e)
+    let lineages: store.Table[
+        u32,
+        Lineage,
+    ] = sub_table(mut d, name, ".lineages", std.codec.key_u32(), std.codec.of()) ?=> |e| Store(e)
+    let rotated: store.Table[
+        (u32, u32),
+        List[i64],
+    ] = sub_table(mut d, name, ".rotated", std.codec.key_of(), std.codec.of_list()) ?=> |e| Store(e)
+    let tables = IvfTables(
+        scan: take scan,
+        refine: take refine,
+        mentions: take mentions,
+        fill: take fill,
+        gens: take gens,
+        lineages: take lineages,
+        rotated: take rotated,
+    )
+    let v: Ivf[
+        K,
+        V,
+    ] = Ivf(
+        tables: take tables,
+        source: clone(source),
+        decl: clone(decl),
+        extract: extract,
+        ordinal: ordinal,
+        metric: metric,
+        dims: shape.dims,
+        padded: padded,
+        clusters: shape.clusters,
+        name: clone(name),
+    )
+    let fold: store.Fold[
+        Ivf[K, V],
+        K,
+        V,
+        store.Error,
+    ] = store.Fold(
+        env: clone(v),
+        apply: code.describe(ivf_apply),
+        merge: code.describe(ivf_merge),
+        drop: code.describe(ivf_drop),
+    )
     store.projector(mut d, decl, source, Local, fold, store.cadence(), shape.steps) ?=> |e| Store(e)
     Ok(take v)
 }
@@ -174,11 +226,14 @@ fn rotation_signs(padded: u64) -> List[i64] {
             bits = state
             left = 64
         }
-        list.push(mut out, if bits & 1 == 1 {
-            -1i64
-        } else {
-            1i64
-        })
+        list.push(
+            mut out,
+            if bits & 1 == 1 {
+                -1i64
+            } else {
+                1i64
+            },
+        )
         bits = bits >> 1
         left -= 1
     }
@@ -288,8 +343,14 @@ fn floor_i64(x: f64) -> i64 {
 // The RaBitQ code of one vector under lineage `t`: its nearest centroid,
 // the sign plane of its rotated residual, and an extended 4-bit code whose
 // rescale maximizes its cosine with the residual (Extended RaBitQ).
-fn encode(t: Trained, metric: Metric, dims: u64, padded: u64, rotation: List[i64], raw: List[i8]) ->
-    Encoded {
+fn encode(
+    t: Trained,
+    metric: Metric,
+    dims: u64,
+    padded: u64,
+    rotation: List[i64],
+    raw: List[i8],
+) -> Encoded {
     let cluster = nearest(t, dims, raw)
     let at = cluster * dims
     let mut residual: List[i64] = list.with_capacity(padded)
@@ -335,19 +396,32 @@ fn encode(t: Trained, metric: Metric, dims: u64, padded: u64, rotation: List[i64
         for _ in 0u64 .. padded / 2 {
             list.push(mut ex, 0x88u8)
         }
-        return Encoded(cluster: int.narrow(cluster), signs: take signs, pop: pop, base: base,
-            f: 0.0, g: 0.0, ex: take ex, h: 0.0)
+        return Encoded(
+            cluster: int.narrow(cluster),
+            signs: take signs,
+            pop: pop,
+            base: base,
+            f: 0.0,
+            g: 0.0,
+            ex: take ex,
+            h: 0.0,
+        )
     }
     let n = to_f64(int.narrow(padded))
     let r2f = to_f64(r2)
     let f = r2f / to_f64(sabs)
     let xo = to_f64(sabs) / (n * n * float.sqrt(r2f))
     let spread = 1.0 - xo * xo
-    let g = float.sqrt(r2f) * EPSILON0 * float.sqrt(if float.lt(spread, 0.0) {
-        0.0
-    } else {
-        spread
-    }) / (xo * float.sqrt(n - 1.0))
+    let g = float.sqrt(r2f)
+        * EPSILON0
+        * float.sqrt(
+            if float.lt(spread, 0.0) {
+                0.0
+            } else {
+                spread
+            },
+        )
+        / (xo * float.sqrt(n - 1.0))
     // The rescale grid: the largest |coordinate| maps to 2.0 .. 8.0 code
     // units in steps of 0.25; the first best cosine wins.
     let mut best_codes: List[i64] = list.new()
@@ -385,8 +459,16 @@ fn encode(t: Trained, metric: Metric, dims: u64, padded: u64, rotation: List[i64
         let hi: u8 = int.narrow(best_codes[2 * i + 1])
         list.push(mut ex, lo | (hi << 4))
     }
-    Encoded(cluster: int.narrow(cluster), signs: take signs, pop: pop, base: base, f: f, g: g,
-        ex: take ex, h: r2f / to_f64(best_y))
+    Encoded(
+        cluster: int.narrow(cluster),
+        signs: take signs,
+        pop: pop,
+        base: base,
+        f: f,
+        g: g,
+        ex: take ex,
+        h: r2f / to_f64(best_y),
+    )
 }
 
 // SplitMix64 with rejection of the short residue range for a uniform draw.
@@ -401,8 +483,11 @@ fn sample_slot(mut state: u64, seen: u64) -> u64 {
     }
 }
 
-fn training_sample[K, V](tx: store.Tx, v: Ivf[K, V], wanted: u64) -> Result[List[List[i8]],
-    store.Error] {
+fn training_sample[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    wanted: u64,
+) -> Result[List[List[i8]], store.Error] {
     let mut state = 0u64
     for byte in string.as_bytes(v.name) {
         let wide: u64 = int.widen(byte)
@@ -528,16 +613,22 @@ fn lineage_of[K, V](tx: store.Tx, v: Ivf[K, V], id: Option[u32]) -> Result[Train
     let Some(found) = store.fetch(tx, v.tables.lineages, at)? else {
         return Error(MigrationFault)
     }
-    Ok(Trained(id: Some(at), clusters: int.widen(found.clusters), centroids: clone(
-        found.centroids)))
+    Ok(Trained(
+        id: Some(at),
+        clusters: int.widen(found.clusters),
+        centroids: clone(found.centroids),
+    ))
 }
 
 // The lineage generation `generation` encodes under, chosen at its first
 // write: the newest trained lineage of the live generations; with none, a
 // new one trained from the source (stored under this generation's id) once
 // the source has enough rows; else the untrained one.
-fn generation_lineage[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32) -> Result[Trained,
-    store.Error] {
+fn generation_lineage[K, V](
+    mut tx: store.Tx,
+    v: Ivf[K, V],
+    generation: u32,
+) -> Result[Trained, store.Error] {
     if let Some(meta) = store.fetch(tx, v.tables.gens, generation)? {
         return lineage_of(tx, v, meta.lineage)
     }
@@ -563,8 +654,12 @@ fn generation_lineage[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32) -> 
 }
 
 // Stores `trained` as lineage `id`, with each centroid rotated.
-fn put_lineage[K, V](mut tx: store.Tx, v: Ivf[K, V], id: u32, take trained: Lineage) -> Result[(),
-    store.Error] {
+fn put_lineage[K, V](
+    mut tx: store.Tx,
+    v: Ivf[K, V],
+    id: u32,
+    take trained: Lineage,
+) -> Result[(), store.Error] {
     let rotation = rotation_signs(v.padded)
     for c in 0u64 .. int.widen(trained.clusters) {
         let mut centroid: List[i8] = list.with_capacity(v.dims)
@@ -591,10 +686,24 @@ fn refinement_slots(padded: u64) -> u64 {
 
 // Appends one encoded vector to its cluster's last block of `generation`
 // and records the key's mention.
-fn append[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, take key: Bytes, take raw: List[
-    i8], take encoded: Encoded) -> Result[(), store.Error] {
-    let Encoded(cluster: cluster, signs: take signs, pop: pop, base: base, f: f, g: g, ex: take ex,
-        h: h) = take encoded
+fn append[K, V](
+    mut tx: store.Tx,
+    v: Ivf[K, V],
+    generation: u32,
+    take key: Bytes,
+    take raw: List[i8],
+    take encoded: Encoded,
+) -> Result[(), store.Error] {
+    let Encoded(
+        cluster: cluster,
+        signs: take signs,
+        pop: pop,
+        base: base,
+        f: f,
+        g: g,
+        ex: take ex,
+        h: h,
+    ) = take encoded
     let filled = match store.fetch(tx, v.tables.fill, (generation, cluster))? {
         Some(n) => n,
         None => 0u32,
@@ -610,8 +719,14 @@ fn append[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, take key: Bytes
             for _ in 0u64 .. pairs * BATCH {
                 list.push(mut plane, 0u8)
             }
-            Block(keys: list.new(), signs: take plane, pop: list.new(), base: list.new(),
-                f: list.new(), g: list.new())
+            Block(
+                keys: list.new(),
+                signs: take plane,
+                pop: list.new(),
+                base: list.new(),
+                f: list.new(),
+                g: list.new(),
+            )
         },
     }
     let at: u64 = int.widen(slot)
@@ -643,8 +758,11 @@ fn append[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, take key: Bytes
 // toward the page's postings limit (TEND-3): one code for a present row,
 // none for a mask or a key the generation already mentions. The page reads
 // the generation's lineage once, at its first present row.
-fn ivf_apply[K, V](mut tx: store.Tx, v: Ivf[K, V], mut page: store.FoldPage[K, V]) -> Result[(),
-    store.Error] {
+fn ivf_apply[K, V](
+    mut tx: store.Tx,
+    v: Ivf[K, V],
+    mut page: store.FoldPage[K, V],
+) -> Result[(), store.Error] {
     let rotation = rotation_signs(v.padded)
     let mut lineage: Option[Trained] = None
     let mut written = 0u64
@@ -693,13 +811,20 @@ type Part {
 // of N and TRAIN_ROWS * clusters. It reads the inputs' fill rows, one block
 // per sampled block and one mention per sampled slot. Returns the sample's
 // raw codes and N.
-fn merge_sample[K, V](tx: store.Tx, v: Ivf[K, V], inputs: List[u32]) -> Result[(List[List[i8]],
-    u64), store.Error] {
+fn merge_sample[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    inputs: List[u32],
+) -> Result[(List[List[i8]], u64), store.Error] {
     let mut runs: List[(u32, u32, u64)] = list.new()
     let mut total = 0u64
     for g in inputs {
-        let mut cursor = store.range(tx, v.tables.fill, Included((g, 0u32)), Excluded((g + 1,
-            0u32)))?
+        let mut cursor = store.range(
+            tx,
+            v.tables.fill,
+            Included((g, 0u32)),
+            Excluded((g + 1, 0u32)),
+        )?
         while let Some((key, filled)) = store.next_in(tx, mut cursor)? {
             if filled != 0 {
                 let n: u64 = int.widen(filled)
@@ -732,8 +857,9 @@ fn merge_sample[K, V](tx: store.Tx, v: Ivf[K, V], inputs: List[u32]) -> Result[(
             keys = take held
             cached = Some(block_key)
         }
-        let Some(take mention) = store.fetch(tx, v.tables.mentions, (g, clone(keys[slot %
-            BATCH])))? else {
+        let Some(
+            take mention,
+        ) = store.fetch(tx, v.tables.mentions, (g, clone(keys[slot % BATCH])))? else {
             return Error(MigrationFault)
         }
         let At(take raw) = take mention else {
@@ -763,8 +889,12 @@ fn centroid_at(t: Trained, c: u64, dims: u64) -> List[i8] {
 // TRAIN_ROUNDS of k-means) until no cluster is bloated, a cluster's rows
 // cannot be told apart, or the lineage holds MAX_SPLIT * clusters
 // centroids.
-fn derive_lineage[K, V](tx: store.Tx, v: Ivf[K, V], inputs: List[u32], base: Trained) -> Result[
-    Option[Lineage], store.Error] {
+fn derive_lineage[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    inputs: List[u32],
+    base: Trained,
+) -> Result[Option[Lineage], store.Error] {
     let (take sample, total) = merge_sample(tx, v, inputs)?
     let s = list.len(sample)
     if s == 0 {
@@ -861,8 +991,11 @@ fn derive_lineage[K, V](tx: store.Tx, v: Ivf[K, V], inputs: List[u32], base: Tra
 // read the same one. It is generation_lineage's choice, except that a
 // merge from the oldest generation over a trained lineage derives a new
 // lineage (stored under the output's id) when derive_lineage finds one.
-fn merge_lineage[K, V](mut tx: store.Tx, v: Ivf[K, V], merge: store.Merge) -> Result[Trained,
-    store.Error] {
+fn merge_lineage[K, V](
+    mut tx: store.Tx,
+    v: Ivf[K, V],
+    merge: store.Merge,
+) -> Result[Trained, store.Error] {
     if let Some(meta) = store.fetch(tx, v.tables.gens, merge.into)? {
         return lineage_of(tx, v, meta.lineage)
     }
@@ -890,33 +1023,47 @@ fn successor(key: Bytes) -> Bytes {
 
 // The saved successor is inclusive. A repeated page still consumes keys
 // already in the output generation without appending their vectors twice.
-fn ivf_merge[K, V](mut tx: store.Tx, v: Ivf[K, V], merge: store.Merge, limits: store.Limits) ->
-    Result[Option[Bytes], store.Error] {
+fn ivf_merge[K, V](
+    mut tx: store.Tx,
+    v: Ivf[K, V],
+    merge: store.Merge,
+    limits: store.Limits,
+) -> Result[Option[Bytes], store.Error] {
     let start: store.Bound[Bytes] = match merge.resume {
         Some(raw) => Included(clone(raw)),
         None => Unbounded,
     }
     let t = merge_lineage(mut tx, v, merge)?
     let rotation = rotation_signs(v.padded)
-    let last = store.merge_generations(mut tx, v.tables.mentions, merge.inputs, start, limits,
-        scoped fn(mut out: store.Tx, key: Bytes, take mention: Mention) -> Result[u64, store.Error] {
-        if let Some(_) = store.fetch(out, v.tables.mentions, (merge.into, clone(key)))? {
-            return Ok(0)
-        }
-        match take mention {
-            At(take raw) => {
-                let e = encode(t, v.metric, v.dims, v.padded, rotation, raw)
-                append(mut out, v, merge.into, clone(key), take raw, take e)?
-                Ok(1)
-            },
-            Masked => {
-                if merge.masks {
-                    store.put(mut out, v.tables.mentions, (merge.into, clone(key)), Masked)?
-                }
-                Ok(0)
-            },
-        }
-    })?
+    let last = store.merge_generations(
+        mut tx,
+        v.tables.mentions,
+        merge.inputs,
+        start,
+        limits,
+        scoped fn(
+            mut out: store.Tx,
+            key: Bytes,
+            take mention: Mention,
+        ) -> Result[u64, store.Error] {
+            if let Some(_) = store.fetch(out, v.tables.mentions, (merge.into, clone(key)))? {
+                return Ok(0)
+            }
+            match take mention {
+                At(take raw) => {
+                    let e = encode(t, v.metric, v.dims, v.padded, rotation, raw)
+                    append(mut out, v, merge.into, clone(key), take raw, take e)?
+                    Ok(1)
+                },
+                Masked => {
+                    if merge.masks {
+                        store.put(mut out, v.tables.mentions, (merge.into, clone(key)), Masked)?
+                    }
+                    Ok(0)
+                },
+            }
+        },
+    )?
     match last {
         Some(key) => Ok(Some(successor(key))),
         None => Ok(None),
@@ -926,13 +1073,21 @@ fn ivf_merge[K, V](mut tx: store.Tx, v: Ivf[K, V], merge: store.Merge, limits: s
 // The fold's drop: up to `limits.rows` rows of a retired generation, its
 // mentions first; then its blocks, fill counts and record, and the lineage
 // it encodes under (trained or inherited) once no other generation does.
-fn ivf_drop[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, limits: store.Limits) -> Result[
-    bool, store.Error] {
+fn ivf_drop[K, V](
+    mut tx: store.Tx,
+    v: Ivf[K, V],
+    generation: u32,
+    limits: store.Limits,
+) -> Result[bool, store.Error] {
     let mut budget = limits.rows
     let mut keys: List[(u32, Bytes)] = list.new()
     {
-        let mut cursor = store.range(tx, v.tables.mentions, Included((generation, list.new())),
-            Excluded((generation + 1, list.new())))?
+        let mut cursor = store.range(
+            tx,
+            v.tables.mentions,
+            Included((generation, list.new())),
+            Excluded((generation + 1, list.new())),
+        )?
         while list.len(keys) < budget {
             let Some((take key, _)) = store.next_in(tx, mut cursor)? else {
                 break
@@ -949,8 +1104,12 @@ fn ivf_drop[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, limits: store
     }
     let mut sections: List[RefineKey] = list.new()
     {
-        let mut cursor = store.range(tx, v.tables.refine, Included((generation, 0u32, 0u32, 0u32)),
-            Excluded((generation + 1, 0u32, 0u32, 0u32)))?
+        let mut cursor = store.range(
+            tx,
+            v.tables.refine,
+            Included((generation, 0u32, 0u32, 0u32)),
+            Excluded((generation + 1, 0u32, 0u32, 0u32)),
+        )?
         while list.len(sections) < budget {
             let Some((key, _)) = store.next_in(tx, mut cursor)? else {
                 break
@@ -967,8 +1126,12 @@ fn ivf_drop[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, limits: store
     }
     let mut blocks: List[ScanKey] = list.new()
     {
-        let mut cursor = store.range(tx, v.tables.scan, Included((generation, 0u32, 0u32)),
-            Excluded((generation + 1, 0u32, 0u32)))?
+        let mut cursor = store.range(
+            tx,
+            v.tables.scan,
+            Included((generation, 0u32, 0u32)),
+            Excluded((generation + 1, 0u32, 0u32)),
+        )?
         while list.len(blocks) < budget {
             let Some((key, _)) = store.next_in(tx, mut cursor)? else {
                 break
@@ -985,8 +1148,12 @@ fn ivf_drop[K, V](mut tx: store.Tx, v: Ivf[K, V], generation: u32, limits: store
     }
     let mut fills: List[(u32, u32)] = list.new()
     {
-        let mut cursor = store.range(tx, v.tables.fill, Included((generation, 0u32)), Excluded((
-            generation + 1, 0u32)))?
+        let mut cursor = store.range(
+            tx,
+            v.tables.fill,
+            Included((generation, 0u32)),
+            Excluded((generation + 1, 0u32)),
+        )?
         while list.len(fills) < budget {
             let Some((key, _)) = store.next_in(tx, mut cursor)? else {
                 break

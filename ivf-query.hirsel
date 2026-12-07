@@ -55,9 +55,12 @@ fn admit(mut best: List[Est], r: u64, take e: Est) {
 }
 
 fn hits_of[K, V](v: Ivf[K, V], mut cands: List[Cand], k: u64) -> Result[List[Hit[K]], Error] {
-    std.list.sort(mut cands, fn(a, b) -> Order {
-        cand_order(a, b)
-    })
+    std.list.sort(
+        mut cands,
+        fn(a, b) -> Order {
+            cand_order(a, b)
+        },
+    )
     let mut out: List[Hit[K]] = list.new()
     for c in cands {
         if list.len(out) == k {
@@ -82,8 +85,13 @@ fn exact_code[K, V](v: Ivf[K, V], key: K, value: V) -> Result[List[i8], Error] {
 
 // Every row the Tx sees, scored exactly: the answer when the projection has
 // no image to read, or the Tx no pin at it.
-fn exact_scan[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, filter: Filter) -> Result[List[
-    Hit[K]], Error] {
+fn exact_scan[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    q: List[i8],
+    k: u64,
+    filter: Filter,
+) -> Result[List[Hit[K]], Error] {
     let mut best: List[Hit[K]] = list.new()
     let mut rows = store.range(tx, v.source, Unbounded, Unbounded) ?=> |e| Store(e)
     while let Some((take key, take value)) = (store.next_in(tx, mut rows) ?=> |e| Store(e)) {
@@ -97,9 +105,12 @@ fn exact_scan[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, filter: Fil
 }
 
 fn holds(sorted: List[Bytes], key: Bytes) -> bool {
-    match std.list.binary_search_by(sorted, fn(x) -> Order {
-        list.compare_bytes(x, key)
-    }) {
+    match std.list.binary_search_by(
+        sorted,
+        fn(x) -> Order {
+            list.compare_bytes(x, key)
+        },
+    ) {
         Ok(_) => true,
         Error(_) => false,
     }
@@ -144,8 +155,16 @@ type Probe {
     norm: f64
 }
 
-fn probe_of(metric: Metric, q: List[i8], centroid: List[i8], at: u64, dims: u64, rotated_q: List[
-    i64], rotated_c: List[i64], padded: u64) -> Probe {
+fn probe_of(
+    metric: Metric,
+    q: List[i8],
+    centroid: List[i8],
+    at: u64,
+    dims: u64,
+    rotated_q: List[i64],
+    rotated_c: List[i64],
+    padded: u64,
+) -> Probe {
     let mut residual: List[i64] = list.with_capacity(padded)
     let mut lo = rotated_q[0] - rotated_c[0]
     let mut hi = lo
@@ -178,11 +197,16 @@ fn probe_of(metric: Metric, q: List[i8], centroid: List[i8], at: u64, dims: u64,
         } else {
             floor_i64((to_f64(residual[j]) - lof) / delta + 0.5)
         }
-        list.push(mut codes, int.narrow(if u > 15 {
-            15i64
-        } else {
-            u
-        }))
+        list.push(
+            mut codes,
+            int.narrow(
+                if u > 15 {
+                    15i64
+                } else {
+                    u
+                },
+            ),
+        )
     }
     let pairs = padded / 8
     let mut luts: Bytes = list.with_capacity(pairs * 32)
@@ -199,11 +223,18 @@ fn probe_of(metric: Metric, q: List[i8], centroid: List[i8], at: u64, dims: u64,
             }
         }
     }
-    Probe(residual: take residual, luts: take luts, lo: lof, delta: delta, total: to_f64(total),
+    Probe(
+        residual: take residual,
+        luts: take luts,
+        lo: lof,
+        delta: delta,
+        total: to_f64(total),
         centre: match metric {
-        Dot => to_f64(dot),
-        L2 => 0.0 - to_f64(d2),
-    }, norm: float.sqrt(to_f64(d2)))
+            Dot => to_f64(dot),
+            L2 => 0.0 - to_f64(d2),
+        },
+        norm: float.sqrt(to_f64(d2)),
+    )
 }
 
 // Each centroid of one lineage scored against the query, in cluster order:
@@ -250,25 +281,28 @@ fn ranked_pairs(plans: List[GenPlan], lineals: List[Lineal]) -> List[Pair] {
             }
         }
     }
-    std.list.sort(mut out, fn(a, b) -> Order {
-        if a.score > b.score {
-            Less
-        } else if a.score < b.score {
-            Greater
-        } else if a.plan != b.plan {
-            if a.plan < b.plan {
+    std.list.sort(
+        mut out,
+        fn(a, b) -> Order {
+            if a.score > b.score {
                 Less
-            } else {
+            } else if a.score < b.score {
                 Greater
+            } else if a.plan != b.plan {
+                if a.plan < b.plan {
+                    Less
+                } else {
+                    Greater
+                }
+            } else if a.cluster < b.cluster {
+                Less
+            } else if a.cluster > b.cluster {
+                Greater
+            } else {
+                Equal
             }
-        } else if a.cluster < b.cluster {
-            Less
-        } else if a.cluster > b.cluster {
-            Greater
-        } else {
-            Equal
-        }
-    })
+        },
+    )
     take out
 }
 
@@ -282,8 +316,13 @@ fn allowed_bytes[K, V](v: Ivf[K, V], filter: Filter, key: Bytes) -> Result[bool,
 }
 
 // Whether a generation newer than position `from` of `ids` mentions `key`.
-fn shadowed[K, V](tx: store.Tx, v: Ivf[K, V], ids: List[u32], from: u64, key: Bytes) -> Result[bool,
-    store.Error] {
+fn shadowed[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    ids: List[u32],
+    from: u64,
+    key: Bytes,
+) -> Result[bool, store.Error] {
     for j in from + 1 .. list.len(ids) {
         if let Some(_) = store.fetch(tx, v.tables.mentions, (ids[j], clone(key)))? {
             return Ok(true)
@@ -336,8 +375,15 @@ fn widening(rows: u64, passing: u64) -> u64 {
 // generations for a filter that sets `passing` bits (README "Filtered
 // plans"). The probe budget is global: `wide` of the `clusters` non-empty
 // clusters across all generations.
-fn exact_is_cheaper(rows: u64, clusters: u64, dims: u64, padded: u64, k: u64, probes: u64,
-    passing: u64) -> bool {
+fn exact_is_cheaper(
+    rows: u64,
+    clusters: u64,
+    dims: u64,
+    padded: u64,
+    k: u64,
+    probes: u64,
+    passing: u64,
+) -> bool {
     if rows == 0 || clusters == 0 {
         return false
     }
@@ -367,8 +413,14 @@ fn exact_is_cheaper(rows: u64, clusters: u64, dims: u64, padded: u64, k: u64, pr
 // with no bit set returns no hits and reads nothing. A row `filter` does not
 // allow is skipped before it is admitted or scored exactly, so the 10 * k
 // candidates are all allowed rows (Store 3.3).
-pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: u32,
-    filter: Filter) -> Result[List[Hit[K]], Error] {
+pub fn query_ivf[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    q: List[i8],
+    k: u64,
+    probes: u32,
+    filter: Filter,
+) -> Result[List[Hit[K]], Error] {
     if list.len(q) != v.dims {
         return Error(Dimensions(list.len(q), v.dims))
     }
@@ -383,8 +435,14 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
     let mut changed: List[Bytes] = list.new()
     let mut resume: Option[Bytes] = None
     loop {
-        let read = store.read_tail(tx, v.decl, v.source, take resume,
-            store.Limits(rows: READ_ROWS, byte_limit: READ_BYTES, postings: 4096)) ?=> |e| Store(e)
+        let read = store.read_tail(
+            tx,
+            v.decl,
+            v.source,
+            take resume,
+            store.Limits(rows: READ_ROWS, byte_limit: READ_BYTES, postings: 4096),
+        )
+            ?=> |e| Store(e)
         let Some(take page) = take read else {
             return exact_scan(tx, v, q, k, filter)
         }
@@ -442,8 +500,13 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
         }
         let mut rows = 0u64
         let end: u32 = int.narrow(count)
-        let mut cursor = store.range(tx, v.tables.fill, Included((generation, 0u32)), Excluded((
-            generation, end))) ?=> |e| Store(e)
+        let mut cursor = store.range(
+            tx,
+            v.tables.fill,
+            Included((generation, 0u32)),
+            Excluded((generation, end)),
+        )
+            ?=> |e| Store(e)
         while let Some((key, filled)) = (store.next_in(tx, mut cursor) ?=> |e| Store(e)) {
             let c: u64 = int.widen(key.1)
             fills[c] = filled
@@ -453,8 +516,10 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
             }
         }
         indexed += rows
-        list.push(mut plans,
-            GenPlan(id: generation, at: gi, lineage: of, fills: take fills, rows: rows))
+        list.push(
+            mut plans,
+            GenPlan(id: generation, at: gi, lineage: of, fills: take fills, rows: rows),
+        )
     }
     let asked: u64 = int.widen(probes)
     let mut wide = asked
@@ -502,15 +567,24 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
         let c32: u32 = int.narrow(cluster)
         let filled = plan.fills[cluster]
         let rotated_c = match lineal.id {
-            Some(lineage) => match store.fetch(tx, v.tables.rotated, (lineage, c32)) ?=> |e| Store(
-                e) {
+            Some(
+                lineage,
+            ) => match store.fetch(tx, v.tables.rotated, (lineage, c32)) ?=> |e| Store(e) {
                 Some(take found) => take found,
                 None => return Error(Store(MigrationFault)),
             },
             None => clone(zero),
         }
-        let probe = probe_of(v.metric, q, lineal.trained.centroids, cluster * v.dims, v.dims,
-            rotated_q, rotated_c, v.padded)
+        let probe = probe_of(
+            v.metric,
+            q,
+            lineal.trained.centroids,
+            cluster * v.dims,
+            v.dims,
+            rotated_q,
+            rotated_c,
+            v.padded,
+        )
         let block_count = (filled + 31) / 32
         // The 1-bit pass reads only the sign planes. A slot that its
         // bound, the filter, the tail or a newer generation rules out
@@ -518,11 +592,17 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
         let mut kept: List[Kept] = list.new()
         let mut sections: List[RefineKey] = list.new()
         let mut lengths: List[u64] = list.new()
-        let mut blocks = store.range(tx, v.tables.scan, Included((generation, c32, 0u32)),
-            Excluded((generation, c32, block_count))) ?=> |e| Store(e)
+        let mut blocks = store.range(
+            tx,
+            v.tables.scan,
+            Included((generation, c32, 0u32)),
+            Excluded((generation, c32, block_count)),
+        )
+            ?=> |e| Store(e)
         for blk in 0u32 .. block_count {
-            let Some((block_key, take block)) = (store.next_in(tx, mut blocks) ?=> |e| Store(
-                e)) else {
+            let Some(
+                (block_key, take block),
+            ) = (store.next_in(tx, mut blocks) ?=> |e| Store(e)) else {
                 return Error(Store(MigrationFault))
             }
             if block_key != (generation, c32, blk) {
@@ -534,10 +614,12 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
             for slot in 0u64 .. count {
                 let acc: u64 = int.widen(lanes[(slot % 2) * 16 + slot / 2])
                 let pop: u64 = int.widen(block.pop[slot])
-                let signed = 2.0 * probe.lo * to_f64(int.narrow(pop)) + 2.0 * probe.delta * to_f64(
-                    int.narrow(acc)) - probe.total
-                let upper = probe.centre + block.base[slot] + m * (block.f[slot] * signed +
-                    block.g[slot] * probe.norm)
+                let signed = 2.0 * probe.lo * to_f64(int.narrow(pop))
+                    + 2.0 * probe.delta * to_f64(int.narrow(acc)) -
+                    probe.total
+                let upper = probe.centre
+                    + block.base[slot]
+                    + m * (block.f[slot] * signed + block.g[slot] * probe.norm)
                 if list.len(best) == r && !float.gt(upper, best[r - 1].est) {
                     continue
                 }
@@ -554,12 +636,21 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
                 if n == 0 || sections[n - 1] != section_key {
                     let first = part * section_slots
                     list.push(mut sections, section_key)
-                    list.push(mut lengths, (order.min(first + section_slots, count) - first) *
-                        record_bytes)
+                    list.push(
+                        mut lengths,
+                        (order.min(first + section_slots, count) - first) * record_bytes,
+                    )
                 }
-                list.push(mut kept, Kept(key: clone(key), section: list.len(sections) - 1,
-                    at: (slot % section_slots) * record_bytes, upper: upper,
-                    base: block.base[slot]))
+                list.push(
+                    mut kept,
+                    Kept(
+                        key: clone(key),
+                        section: list.len(sections) - 1,
+                        at: (slot % section_slots) * record_bytes,
+                        upper: upper,
+                        base: block.base[slot],
+                    ),
+                )
             }
         }
         if list.len(kept) == 0 {
@@ -593,17 +684,22 @@ pub fn query_ivf[K, V](tx: store.Tx, v: Ivf[K, V], q: List[i8], k: u64, probes: 
                 let b = section[c.at + 8 + i]
                 let lo: i64 = int.widen(b & 15)
                 let hi: i64 = int.widen(b >> 4)
-                z += (2 * lo - 15) * probe.residual[2 * i] + (2 * hi - 15) * probe.residual[2 * i +
-                    1]
+                z += (2 * lo - 15) * probe.residual[2 * i]
+                    + (2 * hi - 15) * probe.residual[2 * i + 1]
             }
-            admit(mut best, r,
-                Est(key: clone(c.key), est: probe.centre + c.base + m * h * to_f64(z)))
+            admit(
+                mut best,
+                r,
+                Est(key: clone(c.key), est: probe.centre + c.base + m * h * to_f64(z)),
+            )
         }
     }
     let mut keys: List[K] = list.with_capacity(list.len(best))
     for e in best {
-        list.push(mut keys,
-            std.codec.decode_key(store.key_codec(v.source), e.key) ?=> |x| Store(Decode(x)))
+        list.push(
+            mut keys,
+            std.codec.decode_key(store.key_codec(v.source), e.key) ?=> |x| Store(Decode(x)),
+        )
     }
     let rows = store.fetch_many(tx, v.source, keys) ?=> |e| Store(e)
     for i in 0u64 .. list.len(keys) {

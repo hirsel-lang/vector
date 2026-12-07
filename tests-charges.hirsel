@@ -261,7 +261,8 @@ fn ivf_refine_reads(clock: Clock, random: Random) -> Result[(), ()] waits {
     write_rows(mut db, points, far, take steps)
     let _ = settle(mut db, far)
     let mut refine: Option[u32] = None
-    for entry in result.unwrap(store.catalog_entries(store.snapshot(db))) {
+    for entry in result
+        .unwrap(store.catalog_entries(result.unwrap(store.reader(db)), store.snapshot(db))) {
         if entry.name == "far.refine" && entry.rows != 0 {
             refine = Some(entry.id)
         }

@@ -540,7 +540,8 @@ fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tier
     let _ = settle(mut disk, far)
     let _ = settle(mut memory, memory_far)
     if !source_tiered {
-        let catalog = result.unwrap(store.catalog_entries(store.snapshot(disk)))
+        let catalog = result
+            .unwrap(store.catalog_entries(result.unwrap(store.reader(disk)), store.snapshot(disk)))
         let mut moved = 0u64
         for entry in catalog {
             if (entry.name == "far.scan_blocks" || entry.name == "far.refine") && entry.rows != 0 {
@@ -907,8 +908,9 @@ fn ivf_recall(clock: Clock, random: Random) -> Result[(), ()] waits {
 }
 
 // The table id of the published table `name`.
-fn table_id(db: store.Db, name: String) -> u32 {
-    for entry in result.unwrap(store.catalog_entries(store.snapshot(db))) {
+fn table_id(db: store.Db, name: String) -> u32 waits {
+    for entry in result
+        .unwrap(store.catalog_entries(result.unwrap(store.reader(db)), store.snapshot(db))) {
         if entry.name == name && entry.rows != 0 {
             return entry.id
         }

@@ -1,3 +1,5 @@
+//! Exact and IVF-RaBitQ approximate nearest-neighbor vector search over Store tables.
+
 // Form B's query (ivf.hirsel declares the index and folds it).
 // ---- The query.
 type Cand {

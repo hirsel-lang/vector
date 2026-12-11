@@ -28,7 +28,7 @@ fn ivf_demoted_source(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Res
     write_rows(mut disk, points, far, clone(seed))
     write_rows(mut memory, memory_points, memory_far, take seed)
     let (_, source_id) = store.table_identity(points)
-    result.unwrap(store.set_residency(mut disk, source_id, Tiered))
+    result.unwrap(store.set_residency(mut disk, source_id, Tiered(compress: true)))
     let _ = settle(mut disk, far)
     let _ = settle(mut memory, memory_far)
     // Key 10 becomes the query, then the source is demoted while every block

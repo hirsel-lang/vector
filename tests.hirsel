@@ -533,7 +533,7 @@ fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tier
     write_rows(mut memory, memory_points, memory_far, take seed)
     if source_tiered {
         let (_, source_id) = store.table_identity(points)
-        result.unwrap(store.set_residency(mut disk, source_id, Tiered))
+        result.unwrap(store.set_residency(mut disk, source_id, Tiered(compress: true)))
         // Cold exact scan before the first image.
         equal_ivf(ivf_disk_result(disk, far, q), far_look(memory, memory_far, q, IVF_K, 16))
     }
@@ -545,7 +545,7 @@ fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tier
         let mut moved = 0u64
         for entry in catalog {
             if (entry.name == "far.scan_blocks" || entry.name == "far.refine") && entry.rows != 0 {
-                result.unwrap(store.set_residency(mut disk, entry.id, Tiered))
+                result.unwrap(store.set_residency(mut disk, entry.id, Tiered(compress: true)))
                 moved += 1
             }
         }

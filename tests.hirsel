@@ -33,7 +33,8 @@ fn open_points(
     ))
     let mut d = result.unwrap(store.declare(db, Migrate))
     let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
-    let mut decl = result.unwrap(store.declare_table(mut d, "points", std.codec.key_u64(), codes))
+    let mut decl = result
+        .unwrap(store.declare_table_with(mut d, "points", std.codec.key_u64(), codes))
     let near = result
         .unwrap(vector.declare(
         mut d,
@@ -407,7 +408,8 @@ fn bind_far(
 ) -> (Points, Near, Far) waits {
     let mut d = result.unwrap(store.declare(db, mode))
     let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
-    let mut decl = result.unwrap(store.declare_table(mut d, "points", std.codec.key_u64(), codes))
+    let mut decl = result
+        .unwrap(store.declare_table_with(mut d, "points", std.codec.key_u64(), codes))
     let near = result
         .unwrap(vector.declare(mut d, mut decl, "near", metric, code.describe(row_code), ordinal))
     let points = result.unwrap(store.finish(mut d, take decl))

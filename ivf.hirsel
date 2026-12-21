@@ -116,7 +116,7 @@ fn sub_table[K, V](
 ) -> Result[store.Table[K, V], store.Error] {
     let mut full: String = clone(name)
     string.push(mut full, suffix)
-    let decl = store.declare_table(mut d, full, take key, take value)?
+    let decl = store.declare_table_with(mut d, full, take key, take value)?
     store.finish(mut d, take decl)
 }
 

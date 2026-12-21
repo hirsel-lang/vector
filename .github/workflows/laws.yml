@@ -16,7 +16,11 @@ concurrency:
 
 jobs:
   laws:
-    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@bc18c7becac5a04de9eb28b0ba5f44f36de7d43b
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@11b0538f2a0a177f1e6dff9fa81c74cca3e28200
     with:
-      allow: '{".":"Dir,Clock,Random"}'
-      checks: hirsel fmt --check hirsel.hcfg
+      tests: |
+        . --grant Clock --grant Random --grant Tasks --grant Fs
+      required: |
+        hirsel.ai/vector@1/tests/exact_top_k
+        hirsel.ai/vector@1/tests/ivf_recall
+      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 13}'

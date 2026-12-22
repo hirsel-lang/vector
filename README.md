@@ -1,13 +1,13 @@
 # Vector search
 
 Install this package with `hirsel add github:hirsel-lang/vector`.
-Hirsel 0.4.4 or later supplies `std@1` and `store@1`.
+Hirsel 0.5.0 or later supplies `std@1` and `store@1`.
 
 `hirsel.ai/vector@1/vector` finds the rows of a `store` table nearest to a query
 vector. Vectors are `List[i8]` codes. It has two forms. Form A is an exact
 flat scan for small tables, up to about 10,000 rows. Form B is an IVF index
-with RaBitQ codes for larger tables. It is read through a projector and
-reranks its candidates exactly (Store 3.2). Both forms take a prefilter
+with RaBitQ codes for larger tables. A projector maintains it, and a query
+scores its candidates exactly (Store 3.2). Both forms take a prefilter
 bitset that restricts a query to some rows before it scores them
 (Store 3.3).
 
@@ -117,8 +117,8 @@ Call `vector.declare_ivf(mut d, source, name, metric, code, ordinal, shape)` aft
 trains `clusters` centroids, and every commit that folds rows is bounded at
 `steps`. `dims` of 0, `dims` above 4096 once padded to a power of two (at
 least 8), or 0 clusters are refused with `Shape(shape)`. The call declares
-a projection `name` (its tables are `name.scan_blocks`, `.refine`,
-`.mentions`, `.fill`, `.gens`, `.lineages` and `.rotated`) and registers its projector. The
+a projection `name` (its tables are `name.planes`, `.codes`, `.places`,
+`.fills`, `.gens`, `.centroids` and `.rotated`) and registers its projector. The
 store's head steps it as `store.tend(mut db, limits)` quanta (STORE-SPEC §11.12a), and a
 program without a runner calls `tend` itself until `store.idle(debt)`. A present row writes
 one posting toward `limits.postings`, in a fold page and a merge page alike.
@@ -132,25 +132,34 @@ The projector folds the source into immutable generations (STORE-SPEC
   elements.
 - It keeps the residual's sign bits, packed 32 vectors to a block (one byte
   per vector per 8 dimensions, as the kernel reads them), with the
-  estimator's factors.
-- It packs the slots' 4-bit extended codes (Extended RaBitQ) and factors
-  into refinement sections of its own table, keyed `(generation, cluster,
-  block, section)`. A section holds up to `4096 / D` slots (at most 32),
-  each as its factor's eight bytes and `D / 2` code bytes, so a query
-  reads only the sections that hold a slot the 1-bit pass kept.
-  A key's mention keeps its raw code for merges.
+  estimator's factors and the keys of the block's rows.
+- It stores the raw codes beside the block, in sections of up to
+  `4096 / dims` rows (at least 1, at most 32). A query scores a row from
+  its section and reads only the sections that hold a row it kept.
 
-The IVF layout is 3: sign planes in `name.scan_blocks`, keyed
-`(generation, cluster, block)`, and refinement sections in `name.refine`.
-Layouts 1 and 2 kept both in one `name.blocks` table, and a Store that
-holds one is refused: under `Open`, `declare_ivf` returns
-`Store(Missing("name.scan_blocks"))`; under `Migrate`, `store.seal` returns
-`Undeclared("name.blocks")`. Rebuild such an index by declaring the source
-and the index in a fresh Store and copying the source rows into it.
+The IVF layout is 4:
 
-A delete is a mask. A merge writes each key's newest mention among its
-inputs and encodes the row again under the output's centroids. It writes a
-mask only when the merge may not drop masks.
+| Table | Key | Value |
+|---|---|---|
+| `name.planes` | generation, cluster, block | sign plane, factors and keys of up to 32 rows |
+| `name.codes` | generation, cluster, block, section | the rows' raw codes, end to end |
+| `name.places` | generation, row key | the row's cluster and slot, or a mask |
+| `name.fills` | generation | each non-empty cluster and its row count |
+| `name.gens` | generation | its centroids' id and the revision of `code` |
+| `name.centroids`, `name.rotated` | id; id, cluster | the centroids, and each one rotated |
+
+A Store that holds layout 3 (`name.scan_blocks`) is refused, and nothing in
+it changes. Under `Open`, `declare_ivf` returns
+`Store(Missing("name.planes"))`. Under `Migrate` it returns
+`Store(Schema(offset))`, because `name.gens` has another row type. To move
+such a Store, read its source rows with a program built on the release that
+wrote it, and put them into a fresh Store. This release cannot read them in
+place: a declaration that leaves the old tables out does not seal
+(`Undeclared`).
+
+A delete is a mask. A merge writes each key's newest row among its
+inputs, read from its stored code, and encodes it again under the output's
+centroids. It writes a mask only when the merge may not drop masks.
 
 Centroids are trained once, by 8 rounds of k-means on a reservoir of up to
 `32 · clusters` rows sampled across the whole source. The projection name
@@ -161,15 +170,14 @@ it has `clusters` seeds. Training runs at a generation's first write, when
 no live generation has trained centroids and the source has at least
 `4 · clusters` rows. The training commit's step budget covers the scan
 and clustering. Until training, a generation uses one zero centroid.
-A newer generation takes the newest trained centroids.
+A newer generation takes the newest trained centroids of the same `code` revision.
 
 A merge from the oldest generation folds the whole index, and it
 re-clusters when the data has drifted from the lineage. At its first page
 it takes a stride sample of the inputs' rows: with `N` rows in the
 inputs' non-empty clusters laid end to end (oldest input, then cluster,
 then slot), the slots `⌊i · N / S⌋` for `i < S`, with `S = min(N, 32 ·
-clusters)`. It reads one block per sampled block and one mention per
-sampled slot. Each sampled row goes to its nearest centroid of the lineage
+clusters)`. It reads the sampled rows' code sections, each once. Each sampled row goes to its nearest centroid of the lineage
 the merge would otherwise use. Against the target fill `N / clusters`, a
 cluster is bloated when its sample share puts it above twice the target
 (more than `2 · S / clusters` sampled rows), and tiny when, with
@@ -189,11 +197,31 @@ Otherwise the output derives a new lineage, stored under its own id:
 The output encodes every row under the derived lineage; older generations
 keep theirs, and a query scores each distinct lineage once. The choice is
 stored with the output's first page, so a merge resumed after a restart
-uses the same lineage. A lineage's centroid count is its own (the
-`Lineage` record has always carried it), so the layout is unchanged. A
+uses the same lineage. A lineage has its own number of centroids. A
 merge that starts past the oldest generation folds only recent rows and
 keeps the lineage. The derivation is in the first page's commit, bounded
 by `steps` like the training commit.
+
+### Changing `code`
+
+A generation records the revision of the `code` function its codes came
+from. After `code` changes, a query finds a generation of another revision
+and scores every row exactly from the source. Its answers are correct, but it
+costs a scan of the whole table. Merges carry old codes along, so this does
+not end by itself. Ask for a rebuild once, after the declaration:
+
+```
+store.rebuild(mut db, vector.ivf_name(far))
+```
+
+`store.tend` then folds the source again under the new function and trains
+new centroids. Queries stay exact until it publishes. Declare the change with
+`store.declare_migrate(mut db)`: on a Store reopened from disk,
+`store.declare(db, Migrate)` returns `MigrationFault` when form A's index on
+the same table changes with it.
+
+A program assembled without function revisions cannot see the change. Rebuild
+after every change of `code` there, before the next query.
 
 ### Querying
 
@@ -210,24 +238,29 @@ increasing primary key order. The query:
    cluster) pairs, widened by a filter and continued outward while fewer
    than `k` candidates are found ("Filtered plans" below). With `G` live
    generations a query reads `probes` clusters in all, not `G · probes`.
-3. Per probed cluster, quantizes the rotated query residual to 4 bits and
-   builds a lookup table. One transaction-bound cursor streams the cluster's
-   blocks in order. The integer FastScan kernel sums the lookup table over
-   each block's sign plane, 32 vectors at a time.
-4. Takes each vector's 1-bit estimate plus RaBitQ's error bound (ε0 = 1.9)
-   as an upper bound. A vector whose bound cannot beat the 10 · k best
-   extended estimates so far is pruned.
-5. Skips a key the tail holds or a newer generation mentions. A survivor
-   is kept. After the cluster's last block, one `store.fetch_many` reads
-   the refinement sections that hold its kept slots, and each kept slot
-   whose bound still beats the 10 · k best is scored with its 4-bit code.
-   A block whose slots are all pruned, filtered or masked reads no
-   refinement section.
-6. Reranks the 10 · k best estimates exactly from their rows, read with
-   `store.fetch_many`, and merges them with the tail's rows.
+3. Reads the planes of every cluster the budget is sure to reach with one
+   `store.fetch_many`.
+4. Until it holds `10 · k` rows, scores every allowed row of a cluster from
+   its code. After that it quantizes the rotated query residual to 4 bits,
+   builds a lookup table, and the integer FastScan kernel sums the table
+   over each block's sign plane, 32 vectors at a time. A row whose 1-bit
+   estimate plus RaBitQ's error bound (ε0 = 1.9) is below the worst score
+   held is skipped.
+5. Fetches the code sections of the rows left in a cluster with one
+   `store.fetch_many` and scores them exactly. A row that beats the list is
+   admitted unless the tail or a newer generation holds its key. A block
+   whose rows are all skipped or filtered reads no section.
 
-Until the projection has published, or when the Tx has no pin at its image
-(a follower), the query scores every row exactly. A query of another
+The scores are exact, so nothing is reranked, and a query of a published
+image does not read the source.
+
+`vector.query_ivf_exact(tx, v, query, k, filter)` reads every cluster and
+scores every allowed row. Its answer is form A's, in the same order. Use it
+to measure the recall of a `probes` setting, or when a table is small enough.
+
+Until the projection has published, when the Tx has no pin at its image
+(a follower), or after `code` changed, both score every row exactly from the
+source. A query of another
 length is refused with `Dimensions(query length, dims)`. A code of another
 length is refused when a row is folded (`Store(Limit(Value))`) or scored
 (`Dimensions`).
@@ -238,14 +271,49 @@ the source is demoted while its published image still pins Cold pages
 
 ### Cost
 
-The kernel takes about 33 steps per vector at 768 dimensions. A query reads
-the tail's rows and each generation's cluster fills, streams the planned
-(generation, cluster) pairs, checks newer
-generations' mentions for shadowed keys, and fetches up to 10 · k source rows
-in one batch. A query in a `run` records reads of the projection row, the
-tail's span, the fill ranges and the visited block ranges. Its result is
-approximate: rows outside the probed clusters are not seen. The kill-check
-numbers are in the lane report (store-vector-b-3-2-2774).
+A query reads the tail's rows, one row of fills a generation, the centroids
+and the planes of the clusters it probes, the code sections of the rows it
+keeps, and the newer generations' places of the rows it would admit. In a
+`run` it records those reads. Its result is approximate: rows outside the
+probed clusters are not seen.
+
+Median times on one busy x86-64 core, 64 clusters, `k` 10, unfiltered, over
+clustered data (recall@10 at least 0.999 throughout):
+
+| Query | 10,000 × 128 | 2,000 × 768 |
+|---|---|---|
+| 1 probe | 142–270 µs | 65–149 µs |
+| 4 probes | 444–559 µs | 474–1,085 µs |
+| 16 probes | 707–1,206 µs | 1,387–6,086 µs |
+| `query_ivf_exact` | 3.0–3.3 ms | 2.1–3.5 ms |
+| Form A on the same rows | 4.5–12.3 ms | 1.7–3.5 ms |
+
+Recall depends on the data. Over 6,000 × 128 rows in 64 clusters, one probe
+reached 0.999 under `L2` when the rows' centres lay far apart. When the
+centres almost coincided, one probe reached 0.08 and eight 0.39. Measure
+your own with `query_ivf_exact` before choosing `probes`.
+
+When tables are tiered, each batch of cold pages is one more attempt of the
+query. With only the index's tables cold, a query of 6,000 × 128 rows took 2
+attempts more at 1 probe, 6 at 4 and 18 at 16.
+
+A write commits the source row alone. The index changes when `store.tend`
+folds it, so its cost is `tend`'s, and one fold of many rows costs far less a
+row than many folds. Median time of a commit and the folds it causes, and
+bytes written with folds, merges and a last checkpoint, at 10,000 rows and 64
+clusters:
+
+| Write | 128 dimensions | 768 dimensions |
+|---|---|---|
+| Commit alone, one row | 0.06–0.08 ms | 0.07–0.14 ms |
+| Insert, folded at once | 1.1–1.4 ms, 517 KB | 2.7–3.3 ms, 1,967 KB |
+| Update, folded at once | 1.5–1.6 ms, 549 KB | 5.4–7.6 ms, 1,972 KB |
+| Delete, folded at once | 1.1–1.4 ms, 516 KB | 1.3–1.6 ms, 1,904 KB |
+| 256 inserts, folded at once | 41 ms, 1,091 KB | 166–203 ms, 5,009 KB |
+
+The bytes grow with the rows in the table, through merges (1,762 KB an insert
+at 40,000 × 128), and not with the rows in a cluster. The index takes 310
+bytes a row at 128 dimensions and 1,140 at 768, beside the source.
 
 ## Filtering
 
@@ -262,45 +330,43 @@ The filter applies before scoring, not after the cut:
 - Form A skips a disallowed entry before it checks or scores its code.
 - Form B skips a disallowed tail row before it scores it. The key still
   masks the generations, so the row's old codes are not read either. A
-  generation's slot is tested after its 1-bit bound and before the masks,
-  the 4-bit estimate and admission, so the `10 · k` candidates and the
-  exact rerank are all allowed rows. With no image, the exact scan skips a
+  generation's row is tested after its 1-bit bound and before its code is
+  read, so the `10 · k` rows held are all allowed rows. With no image, the exact scan skips a
   disallowed row before it reads its code.
 
 When the scan is exhaustive, a filtered result is therefore the unfiltered
 result with the disallowed rows removed. Form A is always exhaustive. Form
-B is exhaustive with no image, when it chooses the exact scan below, or
-when it probes every cluster and the allowed rows number at most `10 · k`.
+B is exhaustive with no image, when it reads every cluster as below, in
+`query_ivf_exact`, or when it probes every cluster and the allowed rows
+number at most `10 · k`.
 There is no index per filter value. A filtered form B query reads the sign
-plane of every block it probes, but only the refinement sections of the
-allowed slots that survive the 1-bit bound.
+plane of every block it probes, but only the code sections of the allowed
+rows that survive the 1-bit bound.
 
 ### Filtered plans
 
 A form B query under `Only(bits)` plans by the filter's selectivity. Let
 `p` be the number of set bits, `N` the rows the published generations
 index (the sum of their clusters' fills, read once per query), `C` the
-number of non-empty clusters across all of them, `P` the caller's
-`probes`, `d` the dimensions and `d'` the padded dimensions.
+number of non-empty clusters across all of them, and `P` the caller's
+`probes`.
 
 1. `p = 0`: no row is allowed. The query returns no hits and reads nothing.
-2. Otherwise the query compares the bytes each plan reads. An exact scan
-   reads every row's code and key, `E = N · (d + 8)`. Probing reads
-   `S = min(N, max(⌈N · w / C⌉, ⌈N · k / a⌉))` slots of
-   `d' / 8 + 36` bytes each (sign plane, popcount, three factors and key),
-   plus the exact rerank of `min(10 · k, a)` rows of `d + 8` bytes, where
-   `a = min(p, N)` and `w = min(C, W)`. When `E` is at most that
-   probing cost, the query scores every row exactly, as with no image.
+2. Otherwise the budget is `W = P · min(max(⌈N / p⌉, 1), 8)` clusters. It
+   reads about `S = max(⌈N · min(C, W) / C⌉, ⌈N · k / a⌉)` rows, where
+   `a = min(p, N)`. When that leaves at most `min(10 · k, a)` rows of the
+   index unread, the query reads every cluster and scores every allowed row
+   exactly, as `query_ivf_exact` does.
 3. Otherwise the query probes the globally ranked (generation, cluster)
-   pairs, best first, until `W = P · min(max(⌈N / p⌉, 1), 8)` of them have
+   pairs, best first, until `W` of them have
    counted and the tail and the pairs probed so far have yielded at least
    `k` allowed candidates, or the pairs run out. A cluster counts once it
-   yields an allowed slot that no newer key masks, or when it is read
-   against a full list of `10 · k` candidates. A cluster the filter empties
+   yields an allowed row that no newer key masks, or when it is read
+   against a full list of `10 · k` rows. A cluster the filter empties
    does not count, so a filter that allows only rows far from the query
    still gets `W` clusters' worth of them.
 
-`Every` plans with `W = P` and the same rule. The plan reads only the fill rows and the
+`Every` plans with `W = P` and without step 2. The plan reads only the fill rows and the
 filter, so it is the same for every run of a query on one snapshot. Every
 cluster probed costs steps; a query that would overrun the caller's step
 budget stops with it, never with fewer probes than the plan chose.
@@ -331,7 +397,7 @@ budget stops with it, never with fewer probes than the plan chose.
   around 16 centres into three live generations of one lineage and
   queries at 4 probes. Each query reads at most 4 clusters in all,
   counted as the distinct (generation, cluster) prefixes of its reads of
-  `far.scan_blocks`, and recall@10 against form A is at least 0.95. Code
+  `far.planes`, and recall@10 against form A is at least 0.95. Code
   that spends `probes` per generation reads more than 4.
 - `ivf_drift` trains on 512 rows around 16 centres, then adds 2,048 rows
   around 8 centres with every coordinate in 40 .. 100, all of it on one
@@ -341,8 +407,8 @@ budget stops with it, never with fewer probes than the plan chose.
   is at least 0.95 for queries from both populations. A merge that keeps
   the first lineage leaves the drifted rows in one or two clusters.
 - `ivf_refine_reads` (`tests-charges.hirsel`) folds 64 rows of 1,024
-  dimensions into one cluster (two blocks of eight refinement sections)
-  and counts the look's reads of `far.refine`. A filter that allows no
+  dimensions into one cluster (two blocks of eight code sections)
+  and counts the look's reads of `far.codes`. A filter that allows no
   indexed row reads no section. A filter that allows exactly one row reads
   exactly one section and returns form A's filtered hit.
 - `prefilter` puts both forms on a 512-row table with the non-identity
@@ -367,7 +433,16 @@ budget stops with it, never with fewer probes than the plan chose.
   the probes each case names is at least 0.95.
 - `ivf_equal_rows` indexes 300 rows that are all zero, all one vector, or
   half each. Over every cluster the full list is the brute-force ranking with
-  ties in key order, and one probe still returns ten hits.
+  ties in key order, also from `query_ivf_exact`, and one probe still returns
+  ten hits. The other form B laws compare `query_ivf_exact` with form A in
+  every state they check.
+- `ivf_code_change` changes `code` while a fold is open, merges across the
+  change, reopens the store under the first function, and changes again.
+  Until the rebuild every list is form A's. After it, queries read the index
+  again at recall@10 of at least 0.95.
+- `ivf_old_layout` declares form B over layout 3's tables. `Open` and
+  `Migrate` refuse it as they refuse a Store that layout 3 wrote, and the
+  source rows stay readable under the old declaration.
 - `ivf_power_cut` stops a simulated disk before each write or barrier of a
   fold, merge and checkpoint in turn, cuts its power, and reopens the store.
   Both forms must then return every committed row and no other, before and

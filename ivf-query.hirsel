@@ -478,7 +478,7 @@ fn search[K, V](
         return Ok(list.new())
     }
     let prepared = prepare(v.metric, q)
-    let revision = code_revision(v)
+    let revision = Some(code_revision(v))
     let projection = store.projection_row(tx, v.decl) ?=> |e| Store(e)
     let mut ids: List[u32] = list.new()
     for held in projection.generations {

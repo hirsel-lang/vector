@@ -69,3 +69,150 @@ fn ivf_merge_page(clock: Clock, random: Random) -> Result[(), store.Error] waits
     vector.check_ivf_merge_page(mut db, far)?
     store.close(take db)
 }
+
+fn backward_code(_key: u64, value: List[i8]) -> Result[List[i8], Capacity] {
+    Ok(backward(value))
+}
+
+fn backward(value: List[i8]) -> List[i8] {
+    let mut out: List[i8] = list.with_capacity(list.len(value))
+    for i in 0u64 .. list.len(value) {
+        list.push(mut out, value[list.len(value) - 1 - i])
+    }
+    take out
+}
+
+// Puts `count` rows from key `first` into the table and the model of rows.
+fn put_centred(
+    mut db: store.Db,
+    points: Points,
+    far: Far,
+    mut rows: Model,
+    first: u64,
+    count: u64,
+    seed: u64,
+) waits {
+    let mut steps: List[Step] = list.new()
+    for key in first .. first + count {
+        let c = near_centre(key % IVF_CENTRES, seed + key)
+        list.push(mut steps, Put(key, clone(c)))
+        if key < list.len(rows) {
+            rows[key] = Some(take c)
+        } else {
+            list.push(mut rows, Some(take c))
+        }
+    }
+    write_rows(mut db, points, far, take steps)
+}
+
+// One open of the store under one `code` function: four probes must give
+// form A's list before any fold and, with `whole`, after the folds and merges
+// of 512 new rows too. Returns how many merges ran.
+fn code_open(
+    mut db: store.Db,
+    points: Points,
+    near: Near,
+    far: Far,
+    mut rows: Model,
+    turned: bool,
+    first: u64,
+    whole: bool,
+) -> u64 waits {
+    let started = settle(mut db, far)
+    let _ = far_state(mut db, points, near, far, L2, seen_by(rows, turned), whole)
+    put_centred(mut db, points, far, mut rows, first, 512, 7000 + first)
+    let merged = started + settle(mut db, far)
+    let _ = far_state(mut db, points, near, far, L2, seen_by(rows, turned), whole)
+    merged
+}
+
+// The rows as the `code` function gives them.
+fn seen_by(rows: Model, turned: bool) -> Model {
+    let mut out: Model = list.new()
+    for row in rows {
+        list.push(
+            mut out,
+            match row {
+                Some(c) if turned => Some(backward(c)),
+                Some(c) => Some(clone(c)),
+                None => None,
+            },
+        )
+    }
+    take out
+}
+
+/// bug: after the `code` function changes, an index trusts codes the other
+/// function made. Going back to the first function is the sharper case: a
+/// generation that was half built, or merged, across the change can still
+/// carry the first one's name. A rebuild that keeps the old function's
+/// centroids answers from clusters that no longer fit the rows.
+/// oracle: brute-force scores of the rows under the function in force, and
+/// form A's list; after the rebuild, recall@10 at four of sixteen clusters.
+@test
+fn ivf_code_change(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "ivf-code-")
+    let directory = result.unwrap(host.mkdtemp(d, mut name))
+    let options = store.writer_opening(Directory, 2147483648, store.default_settings())
+    let ordinal = code.describe(row_ordinal)
+    let shape = recall_shape()
+    let mut rows: Model = list.new()
+    let mut merged = 0u64
+    {
+        let mut db = result.unwrap(store.open(tasks, directory, clock, random, options))
+        let (
+            before,
+            _,
+            old,
+        ) = bind_code(mut db, Migrate, L2, code.describe(row_code), ordinal, shape)
+        put_centred(mut db, before, old, mut rows, 0, 1024, 1)
+        let _ = settle(mut db, old)
+        put_centred(mut db, before, old, mut rows, 1024, 512, 1)
+        // Leave this generation half built for the next function.
+        for _ in 0u64 .. 2 {
+            let _ = result
+                .unwrap(store.tend(
+                mut db,
+                store.Limits(rows: 128, byte_limit: 1048576, postings: 128),
+            ))
+        }
+        let (
+            points,
+            near,
+            far,
+        ) = bind_code(mut db, Migrate, L2, code.describe(backward_code), ordinal, shape)
+        merged += code_open(mut db, points, near, far, mut rows, true, 1536, true)
+        merged += code_open(mut db, points, near, far, mut rows, true, 512, true)
+        result.unwrap(store.close(take db))
+    }
+    if merged == 0 {
+        fail("code change: no merge ran across the change")
+    }
+    let mut db = result.unwrap(store.open(tasks, directory, clock, random, options))
+    let (
+        points,
+        near,
+        far,
+    ) = bind_code(mut db, Migrate, L2, code.describe(row_code), ordinal, shape)
+    let _ = code_open(mut db, points, near, far, mut rows, false, 0, true)
+    result.unwrap(store.close(take db))
+    let mut last = result.unwrap(store.open(tasks, directory, clock, random, options))
+    let (
+        points_last,
+        near_last,
+        far_last,
+    ) = bind_code(mut last, Migrate, L2, code.describe(backward_code), ordinal, shape)
+    let _ = settle(mut last, far_last)
+    let _ = result.unwrap(store.rebuild(mut last, vector.ivf_name(far_last)))
+    let _ = settle(mut last, far_last)
+    let model = seen_by(rows, true)
+    recall_line(far_state(mut last, points_last, near_last, far_last, L2, model, false))
+    let scan = table_id(last, "far.planes")
+    let (_, _, probed) = probed_look(last, near_last, far_last, scan, far_query(0), IVF_PROBES)
+    if probed == 0 {
+        fail("code change: a rebuilt index is still not read")
+    }
+    result.unwrap(store.close(take last))
+    Ok(())
+}

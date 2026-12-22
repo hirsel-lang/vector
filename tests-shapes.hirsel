@@ -121,6 +121,102 @@ fn ivf_shapes(clock: Clock, random: Random) -> Result[(), ()] waits {
     Ok(())
 }
 
+// A generation's row as layout 3 stored it.
+type OldMeta: codec {
+    lineage: Option[u32]
+}
+
+type OldTables = (Points, store.Table[(u32, u32, u32), Bytes], store.Table[u32, OldMeta])
+
+fn old_layout(mut d: store.Declare) -> Result[OldTables, store.Error] {
+    let points = plain_points(mut d)?
+    let _ = store.projection(mut d, "far")?
+    let block_key: std.codec.Key[(u32, u32, u32)] = std.codec.key_of()
+    let block: std.codec.Codec[Bytes] = std.codec.of()
+    let meta: std.codec.Codec[OldMeta] = std.codec.of()
+    let blocks = store.declare_table_with(mut d, "far.scan_blocks", take block_key, take block)?
+    let gens = store.declare_table_with(mut d, "far.gens", std.codec.key_u32(), take meta)?
+    Ok((points, store.finish(mut d, take blocks)?, store.finish(mut d, take gens)?))
+}
+
+fn plain_points(mut d: store.Declare) -> Result[Points, store.Error] {
+    let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
+    let decl = store.declare_table_with(mut d, "points", std.codec.key_u64(), codes)?
+    store.finish(mut d, take decl)
+}
+
+fn new_layout(mut db: store.Db, mode: store.Mode) -> Result[(), vector.Error] waits {
+    let mut d = store.declare(db, mode) ?=> |e| Store(e)
+    let points = plain_points(mut d) ?=> |e| Store(e)
+    let _ = vector.declare_ivf(
+        mut d,
+        points,
+        "far",
+        L2,
+        code.describe(row_code),
+        code.describe(row_ordinal),
+        vector.Shape(dims: 4, clusters: 8, steps: 1099511627776u64),
+    )?
+    let _ = store.seal(mut db, take d) ?=> |e| Store(e)
+    Ok(())
+}
+
+/// bug: a Store that holds layout 3 is accepted, so its rows are served from
+/// an index that is empty or misread, or the refusal costs the source rows.
+/// oracle: the two errors a Store written by the layout 3 release gave.
+@test
+fn ivf_old_layout(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
+    let mut d = result.unwrap(store.declare(db, Migrate))
+    let tables = result.unwrap(old_layout(mut d))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    let _ = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        store.copy_env(tables),
+        fn(mut tx, tables) -> Result[(), store.Error] {
+            store.put(mut tx, tables.0, 7, four(1, 2, 3, 4))?
+            store.put(mut tx, tables.1, (1, 0, 0), list.new())?
+            store.put(mut tx, tables.2, 1, OldMeta(lineage: None))
+        },
+    ))
+    match new_layout(mut db, Open) {
+        Error(Store(Missing("far.planes"))) => (),
+        _ => fail("old layout: Open did not name the missing table"),
+    }
+    match new_layout(mut db, Migrate) {
+        Error(Store(Schema(_))) => (),
+        _ => fail("old layout: Migrate did not refuse the schema"),
+    }
+    let mut again = result.unwrap(store.declare(db, Open))
+    let (points, _, _) = result.unwrap(old_layout(mut again))
+    let _ = result.unwrap(store.seal(mut db, take again))
+    let read = result.unwrap(store.reader(db))
+    let looked = store.look(
+        read,
+        store.snapshot(db),
+        None,
+        store.copy_env(points),
+        fn(tx, points) -> Option[List[i8]] {
+            result.unwrap(store.fetch(tx, points, 7))
+        },
+    )
+    let Ok(Seen(seen)) = take looked else {
+        fail("old layout: the source did not read")
+    }
+    if seen.value != Some(four(1, 2, 3, 4)) {
+        fail("old layout: the refusals lost a source row")
+    }
+    result.unwrap(store.close(take db))
+    Ok(())
+}
+
 /// bug: rows equal to their centroid, zero rows and queries, or clusters left
 /// empty by equal rows divide by a zero norm, prune an exact tie, or return
 /// too few hits.
@@ -163,6 +259,11 @@ fn ivf_equal_rows(clock: Clock, random: Random) -> Result[(), ()] waits {
                 }
                 if !exact(hits_or_fail(far_look(db, far, q, 300, 8)), ranking, 300) {
                     fail("equal rows: the index over every cluster differs from the model")
+                }
+                for k in [10u64, 300u64, 400u64] {
+                    if !exact(hits_or_fail(far_exact(db, far, q, k)), ranking, k) {
+                        fail("equal rows: the exact query over the index differs from the model")
+                    }
                 }
                 let few = hits_or_fail(far_look(db, far, q, 10, 8))
                 if hits_found(metric, model, q, few, 10, "equal rows") != 10 {

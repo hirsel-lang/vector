@@ -36,10 +36,11 @@ pub type Shape {
 // The lineage a generation's codes were encoded under. None is the
 // untrained lineage: one cluster whose centroid is zero. `code` is the
 // revision of the function its codes came from, empty when the program holds
-// no revisions; a merge of codes from several keeps one that is out of date.
+// no revisions, and None once it holds codes of several: a program that goes
+// back to one of them must not read the others' as its own.
 type GenMeta: codec {
     lineage: Option[u32],
-    code: Bytes
+    code: Option[Bytes]
 }
 
 // Where a generation holds a key: the generation, a cluster and a slot
@@ -548,16 +549,25 @@ fn lineage_of[K, V](tx: store.Tx, v: Ivf[K, V], id: Option[u32]) -> Result[Train
 }
 
 // The lineage generation `generation` encodes under, chosen at its first
-// write: the newest trained lineage of the live generations; with none, a
-// new one trained from the source (stored under this generation's id) once
-// the source has enough rows; else the untrained one.
+// write: the newest lineage of the live generations that was trained on codes
+// of the same function, or on any for codes of several; with none, a new one
+// trained from the source (stored under this generation's id) once the source
+// has enough rows; else the untrained one.
 fn generation_lineage[K, V](
     mut tx: store.Tx,
     v: Ivf[K, V],
     generation: u32,
-    take revision: Bytes,
+    take revision: Option[Bytes],
 ) -> Result[Trained, store.Error] {
     if let Some(meta) = store.fetch(tx, v.tables.gens, generation)? {
+        if meta.code != revision && option.is_some(meta.code) {
+            store.put(
+                mut tx,
+                v.tables.gens,
+                generation,
+                GenMeta(lineage: meta.lineage, code: None),
+            )?
+        }
         return lineage_of(tx, v, meta.lineage)
     }
     let row = store.projection_row(tx, v.decl)?
@@ -565,7 +575,7 @@ fn generation_lineage[K, V](
     for j in 0u64 .. list.len(row.generations) {
         let id = row.generations[list.len(row.generations) - 1 - j].id
         if let Some(meta) = store.fetch(tx, v.tables.gens, id)? {
-            if let Some(_) = meta.lineage {
+            if option.is_some(meta.lineage) && (meta.code == revision || option.is_none(revision)) {
                 chosen = meta.lineage
                 break
             }
@@ -824,7 +834,7 @@ fn ivf_apply[K, V](
         }
         let raw = ivf_code(v, delta.key, value)?
         if let None = lineage {
-            let t = generation_lineage(mut tx, v, delta.generation, code_revision(v))?
+            let t = generation_lineage(mut tx, v, delta.generation, Some(code_revision(v)))?
             writer = Some(writer_of(tx, v, delta.generation, t.clusters)?)
             lineage = Some(take t)
         }
@@ -1082,12 +1092,15 @@ fn merge_lineage[K, V](
     if let Some(meta) = store.fetch(tx, v.tables.gens, merge.into)? {
         return lineage_of(tx, v, meta.lineage)
     }
-    let mut revision = code_revision(v)
+    let mut revision = Some(code_revision(v))
+    let mut first = true
     for g in merge.inputs {
         if let Some(take meta) = store.fetch(tx, v.tables.gens, g)? {
-            if meta.code != revision {
+            if first {
                 revision = clone(meta.code)
-                break
+                first = false
+            } else if meta.code != revision {
+                revision = None
             }
         }
     }

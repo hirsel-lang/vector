@@ -37,6 +37,10 @@ pkg_v1.Package(
                 TestRun(root_limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")]))),
             ),
             (
+                "hirsel.ai/vector@1/tests/ivf_code_change",
+                TestRun(root_limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")]))),
+            ),
+            (
                 "hirsel.ai/vector@1/tests/ivf_demoted_source",
                 TestRun(root_limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")]))),
             ),

@@ -455,23 +455,28 @@ fn bind_far(
     ordinal: StaticFn[fn(u64) -> u64],
     shape: vector.Shape,
 ) -> (Points, Near, Far) waits {
-    let mut d = result.unwrap(store.declare(db, mode))
+    bind_code(mut db, mode, metric, code.describe(row_code), ordinal, shape)
+}
+
+fn bind_code(
+    mut db: store.Db,
+    mode: store.Mode,
+    metric: vector.Metric,
+    extract: StaticFn[fn(u64, List[i8]) -> Result[List[i8], Capacity]],
+    ordinal: StaticFn[fn(u64) -> u64],
+    shape: vector.Shape,
+) -> (Points, Near, Far) waits {
+    let mut d = match mode {
+        Migrate => result.unwrap(store.declare_migrate(mut db)),
+        _ => result.unwrap(store.declare(db, mode)),
+    }
     let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
     let mut decl = result
         .unwrap(store.declare_table_with(mut d, "points", std.codec.key_u64(), codes))
-    let near = result
-        .unwrap(vector.declare(mut d, mut decl, "near", metric, code.describe(row_code), ordinal))
+    let near = result.unwrap(vector.declare(mut d, mut decl, "near", metric, extract, ordinal))
     let points = result.unwrap(store.finish(mut d, take decl))
     let far = result
-        .unwrap(vector.declare_ivf(
-        mut d,
-        points,
-        "far",
-        metric,
-        code.describe(row_code),
-        ordinal,
-        shape,
-    ))
+        .unwrap(vector.declare_ivf(mut d, points, "far", metric, extract, ordinal, shape))
     let _ = result.unwrap(store.seal(mut db, take d))
     (points, take near, take far)
 }
@@ -538,6 +543,24 @@ fn far_read(
     match take looked {
         Seen(take seen) => clone(seen.value),
         _ => fail("ivf law: the look did not run"),
+    }
+}
+
+// The exact query over the index.
+fn far_exact(db: store.Db, far: Far, q: List[i8], k: u64) -> Found waits {
+    let looked = result
+        .unwrap(store.look(
+        result.unwrap(store.reader(db)),
+        store.snapshot(db),
+        None,
+        (store.copy_env(far), store.copy_env(q), k),
+        fn(tx, input) -> Found {
+            vector.query_ivf_exact(tx, input.0, input.1, input.2, Every)
+        },
+    ))
+    match take looked {
+        Seen(take seen) => clone(seen.value),
+        _ => fail("ivf law: the exact look did not run"),
     }
 }
 
@@ -720,7 +743,7 @@ fn far_query(i: u64) -> List[i8] {
 
 // One store state: for each query, form B through a run and through a look
 // gives one list, of distinct present rows at their exact scores, in rank
-// order; with `exact`, it is form A's list. Returns how many of its hits
+// order; with `whole`, it is form A's list. Returns how many of its hits
 // score at least form A's k-th score, summed over the queries.
 fn far_state(
     mut db: store.Db,
@@ -743,6 +766,9 @@ fn far_state(
         }
         let Ok(seen) = far_look(db, far, q, IVF_K, IVF_PROBES) else {
             fail("ivf law: form B refused a query in a look")
+        }
+        if !same_hits(hits_or_fail(far_exact(db, far, q, IVF_K)), a) {
+            fail("ivf law: the exact query over the index differs from form A")
         }
         if !same_hits(b, seen) {
             fail("ivf law: a run and a look of one state answer differently")
@@ -1280,7 +1306,7 @@ const PF_ALL: u64 = 1024
 
 const PF_BITS: u64 = 1000
 
-type Both = (Found, Found)
+type Both = (Found, Found, Found)
 
 // Not the identity, so a filter that confused a key with its ordinal
 // selects other rows. Keys above 332 map past PF_BITS.
@@ -1319,10 +1345,12 @@ fn both_queries(
     let all: Both = (
         vector.query(tx, near, q, PF_ALL, Every),
         vector.query_ivf(tx, far, q, PF_ALL, PF_PROBES, Every),
+        vector.query_ivf_exact(tx, far, q, PF_ALL, Every),
     )
     let only: Both = (
         vector.query(tx, near, q, k, filter),
         vector.query_ivf(tx, far, q, k, PF_PROBES, filter),
+        vector.query_ivf_exact(tx, far, q, k, filter),
     )
     (take all, take only)
 }
@@ -1420,14 +1448,22 @@ fn without(all: List[vector.Hit[u64]], bits: std.bitset.BitSet, k: u64) -> List[
 // outside the filter, so that a filter applied after the cut would fail.
 fn law_case(take answers: (Both, Both), bits: std.bitset.BitSet, k: u64) -> bool {
     let (take all, take only) = take answers
-    let (take all_a, take all_b) = take all
-    let (take only_a, take only_b) = take only
+    let (take all_a, take all_b, take all_exact) = take all
+    let (take only_a, take only_b, take only_exact) = take only
     let a = hits_or_fail(take all_a)
     let b = hits_or_fail(take all_b)
     if !same_hits(a, b) {
         fail("prefilter law: exhaustive form B differs from form A")
     }
+    if !same_hits(hits_or_fail(take all_exact), a) {
+        fail("prefilter law: the exact query over the index differs from form A")
+    }
     let want = without(a, bits, k)
+    if !same_hits(hits_or_fail(take only_exact), want) {
+        fail(
+            "prefilter law: the exact query's filtered list is not its unfiltered list without the rows outside the filter",
+        )
+    }
     if !same_hits(hits_or_fail(take only_a), want) {
         fail(
             "prefilter law: form A's filtered list is not its unfiltered list without the rows outside the filter",
@@ -1678,7 +1714,7 @@ fn prefilter(clock: Clock, random: Random) -> Result[(), ()] waits {
         let q = far_query(0)
         let bits = selective()
         let (_, take only) = both_look(db, near, far, q, 1, Only(clone(bits)))
-        let (take first, _) = take only
+        let (take first, _, _) = take only
         let top = hits_or_fail(take first)[0].key
         let moved = if top == 5 {
             18u64

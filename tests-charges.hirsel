@@ -166,8 +166,8 @@ fn exact_charges(clock: Clock, random: Random) -> Result[(), ()] waits {
     Ok(())
 }
 
-// Form B's refinement reads: 64 rows of 1024 dimensions in one cluster, two
-// full blocks of eight refinement sections each.
+// Form B's code reads: 64 rows of 1024 dimensions in one cluster, two full
+// blocks of eight sections each.
 const REFINE_DIMS: u64 = 1024
 
 const REFINE_ROWS: u64 = 64
@@ -198,7 +198,7 @@ fn reads_table(r: store.Read, id: u32) -> bool {
 }
 
 // Form B and form A on one look, and how many of the look's reads fall in
-// the refinement table.
+// the codes table.
 fn refine_look(
     db: store.Db,
     near: Near,
@@ -236,10 +236,10 @@ fn refine_look(
     (hits_or_fail(take b), hits_or_fail(take a), count)
 }
 
-/// bug: a form B query that reads a block's 4-bit refinement sections before
+/// bug: a form B query that reads a block's code sections before
 /// its 1-bit bound, the filter, the tail mask and the newer-generation mask
 /// have ruled its slots out reads every probed block's sections, so a block
-/// whose 32 slots are all filtered still costs eight refinement rows at 1024
+/// whose 32 slots are all filtered still costs eight section rows at 1024
 /// dimensions.
 /// oracle: the filter's hand-chosen allowed set (no indexed key, then exactly
 /// one key), so the only section a query may read is the one holding that
@@ -263,12 +263,12 @@ fn ivf_refine_reads(clock: Clock, random: Random) -> Result[(), ()] waits {
     let mut refine: Option[u32] = None
     for entry in result
         .unwrap(store.catalog_entries(result.unwrap(store.reader(db)), store.snapshot(db))) {
-        if entry.name == "far.refine" && entry.rows != 0 {
+        if entry.name == "far.codes" && entry.rows != 0 {
             refine = Some(entry.id)
         }
     }
     let Some(refine_id) = refine else {
-        fail("refine law: the published refinement table is empty or missing")
+        fail("refine law: the published codes table is empty or missing")
     }
     let q = refine_code(0x9e37u64)
     // No indexed key passes: no block reads a section.
@@ -276,7 +276,7 @@ fn ivf_refine_reads(clock: Clock, random: Random) -> Result[(), ()] waits {
     std.bitset.set(mut none, REFINE_ROWS + 3)
     let (b, a, reads) = refine_look(db, near, far, refine_id, q, 10, Only(take none))
     if reads != 0 || list.len(a) != 0 || !same_hits(a, b) {
-        fail("refine law: a query whose filter passes no indexed key read a refinement section")
+        fail("refine law: a query whose filter passes no indexed key read a code section")
     }
     // Only key 40 passes: the other block is wholly filtered, and only the
     // one section holding key 40's slot is read.
@@ -291,7 +291,7 @@ fn ivf_refine_reads(clock: Clock, random: Random) -> Result[(), ()] waits {
         || list.len(single_a) != 1
         || single_a[0].key != 40
         || !same_hits(single_a, single_b) {
-        fail("refine law: a single allowed key read other than its one refinement section")
+        fail("refine law: a single allowed key read other than its one code section")
     }
     result.unwrap(store.close(take db))
     Ok(())

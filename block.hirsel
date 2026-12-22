@@ -40,9 +40,7 @@ fn planes_of(b: Block) -> Bytes {
     for key in b.keys {
         held += list.len(key)
     }
-    let mut out: Bytes = list.with_capacity(
-        list.len(b.signs) + count * (FACTOR_BYTES + 4) + held,
-    )
+    let mut out: Bytes = list.with_capacity(list.len(b.signs) + count * (FACTOR_BYTES + 4) + held)
     list.append(mut out, b.signs)
     for x in b.base {
         list.put_word_le(mut out, float.to_bits64(x))

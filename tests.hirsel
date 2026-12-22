@@ -595,7 +595,7 @@ fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tier
             .unwrap(store.catalog_entries(result.unwrap(store.reader(disk)), store.snapshot(disk)))
         let mut moved = 0u64
         for entry in catalog {
-            if (entry.name == "far.scan_blocks" || entry.name == "far.refine") && entry.rows != 0 {
+            if (entry.name == "far.planes" || entry.name == "far.codes") && entry.rows != 0 {
                 result.unwrap(store.set_residency(mut disk, entry.id, Tiered(compress: true)))
                 moved += 1
             }
@@ -842,7 +842,7 @@ fn ordered_import(clock: Clock, random: Random) waits {
     result.unwrap(store.close(take db))
 }
 
-fn refinement_sections(clock: Clock, random: Random) waits {
+fn code_sections(clock: Clock, random: Random) waits {
     let shape = vector.Shape(dims: 512, clusters: 32, steps: 1099511627776u64)
     let (
         take opened,
@@ -858,7 +858,7 @@ fn refinement_sections(clock: Clock, random: Random) waits {
         list.push(mut query, component)
         list.push(mut opposite, 0i8 - component)
     }
-    // The nearest keys straddle a refinement boundary and a block
+    // The nearest keys straddle a section boundary and a block
     // boundary, and include the last slot of a partial section.
     let nearest: Inline[u64, 5] = [7, 8, 31, 32, 68]
     let mut steps: List[Step] = list.new()
@@ -874,11 +874,11 @@ fn refinement_sections(clock: Clock, random: Random) waits {
     let _ = settle(mut db, far)
     let hits = hits_or_fail(far_look(db, far, query, 5, 1))
     if list.len(hits) != 5 {
-        fail("ivf law: refinement sections lost a nearest row")
+        fail("ivf law: code sections lost a nearest row")
     }
     for i in 0u64 .. 5 {
         if hits[i].key != nearest[i] || hits[i].score != 0 {
-            fail("ivf law: refinement sections changed the nearest rows or tie order")
+            fail("ivf law: code sections changed the nearest rows or tie order")
         }
     }
     result.unwrap(store.close(take db))
@@ -889,12 +889,12 @@ fn refinement_sections(clock: Clock, random: Random) waits {
 /// candidate, or prunes with a wrong 1-bit bound loses recall against form
 /// A, returns an absent row, or answers a run and a look differently.
 /// Training on a key prefix can omit a population and miss its nearest row at one probe.
-/// Reading refinement codes from the wrong section can lose exact matches.
+/// Reading codes from the wrong section can lose exact matches.
 /// oracle: the form A exhaustive scan, brute-force model scores, and hand-chosen exact ties across section boundaries.
 @test
 fn ivf_recall(clock: Clock, random: Random) -> Result[(), ()] waits {
     ordered_import(clock, random)
-    refinement_sections(clock, random)
+    code_sections(clock, random)
     let metrics: Inline[vector.Metric, 2] = [L2, Dot]
     for metric in metrics {
         let (
@@ -1071,7 +1071,7 @@ fn ivf_global_budget(clock: Clock, random: Random) -> Result[(), ()] waits {
     fold_rows(mut db, points, far, mut model, 0, IVF_ROWS)
     fold_rows(mut db, points, far, mut model, IVF_ROWS, IVF_ROWS / 4)
     fold_rows(mut db, points, far, mut model, IVF_ROWS + IVF_ROWS / 4, IVF_ROWS / 16)
-    let scan = table_id(db, "far.scan_blocks")
+    let scan = table_id(db, "far.planes")
     let mut found = 0u64
     for i in 0u64 .. IVF_QUERIES {
         let q = far_query(i)

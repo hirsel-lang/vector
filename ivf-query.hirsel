@@ -286,16 +286,6 @@ type GenPlan {
     fills: List[u32]
 }
 
-// Bytes a query reads per row: an exact scan reads the row's code and key,
-// a probe its slot's sign plane, popcount, three factors and key.
-fn row_bytes(dims: u64) -> u64 {
-    dims + 8
-}
-
-fn slot_bytes(padded: u64) -> u64 {
-    padded / 8 + 36
-}
-
 fn ceil_div(a: u64, b: u64) -> u64 {
     (a + b - 1) / b
 }
@@ -307,37 +297,89 @@ fn widening(rows: u64, passing: u64) -> u64 {
     order.max(order.min(ceil_div(rows, passing), 8), 1)
 }
 
-// Whether an exact scan of the source reads no more bytes than probing the
-// generations for a filter that sets `passing` bits (README "Filtered
-// plans"). The probe budget is global: `wide` of the `clusters` non-empty
-// clusters across all generations.
-fn exact_is_cheaper(
-    rows: u64,
-    clusters: u64,
-    dims: u64,
-    padded: u64,
-    k: u64,
-    probes: u64,
-    passing: u64,
-) -> bool {
-    if rows == 0 || clusters == 0 {
-        return false
-    }
+// Whether a filter that sets `passing` bits leaves a budget of `wide`
+// clusters no more than one rerank's rows short of the whole index (README
+// "Filtered plans"). The budget reads `wide` of the `clusters` non-empty
+// clusters, or as many as `k` allowed rows take.
+fn reads_nearly_all(rows: u64, clusters: u64, k: u64, wide: u64, passing: u64) -> bool {
     let allowed = order.min(passing, rows)
-    let budget = order.min(clusters, probes * widening(rows, passing))
-    let by_probes = ceil_div(rows * budget, clusters)
+    let by_probes = ceil_div(rows * order.min(clusters, wide), clusters)
     let by_hits = ceil_div(rows * k, allowed)
-    let scanned = order.min(rows, order.max(by_probes, by_hits))
-    let probe = scanned * slot_bytes(padded) + order.min(RERANK * k, allowed) * row_bytes(dims)
-    rows * row_bytes(dims) <= probe
+    rows - order.min(rows, order.max(by_probes, by_hits)) <= order.min(RERANK * k, allowed)
 }
 
-// A slot the 1-bit pass kept: its block's position among the cluster's
-// planes, its slot there, and its section's position in the cluster's fetch.
+// Blocks one read of planes takes at most, past its first cluster.
+const READ_BLOCKS: u64 = 1024
+
+// A block a query has read: its generation's position among the
+// projection's, and the slots it holds.
+type Lot {
+    at: u64,
+    count: u64
+}
+
+// A slot whose code a query scores: its block's position among the blocks
+// read, its slot there, and its section's position among the wanted ones.
 type Kept {
-    blk: u64,
+    lot: u64,
     slot: u64,
     section: u64
+}
+
+fn planes_at(planes: List[Option[Bytes]], i: u64) -> Result[View[Bytes], Error] in planes {
+    match view planes[i] {
+        Some(raw) => Ok(raw),
+        None => Error(Store(MigrationFault)),
+    }
+}
+
+// Scores the kept slots exactly from their codes, whose sections one
+// fetch_many reads, and admits each that no newer row of its key masks.
+// Empties both lists and returns whether it admitted a row.
+fn score_kept[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    q: Prepared,
+    ids: List[u32],
+    changed: List[Bytes],
+    planes: List[Option[Bytes]],
+    lots: List[Lot],
+    mut sections: List[CodesKey],
+    mut kept: List[Kept],
+    mut top: List[Cand],
+    r: u64,
+) -> Result[bool, Error] {
+    if list.len(kept) == 0 {
+        return Ok(false)
+    }
+    let slots = section_slots(v.dims)
+    let codes = store.fetch_many(tx, v.tables.codes, sections) ?=> |e| Store(e)
+    let mut admitted = false
+    for c in kept {
+        let within = c.slot % slots
+        let Some(section) = view codes[c.section] else {
+            return Error(Store(MigrationFault))
+        }
+        if list.len(section) < (within + 1) * v.dims {
+            return Error(Store(MigrationFault))
+        }
+        let near = score_prepared(q, code_at(section, within, v.dims))
+        if list.len(top) == r && near < top[r - 1].score {
+            continue
+        }
+        let lot = view lots[c.lot]
+        let key = slot_key(planes_at(planes, c.lot)?, v.padded, lot.count, c.slot)
+        if !enters(top, r, near, key)
+            || holds(changed, key)
+            || (shadowed(tx, v, ids, lot.at, key) ?=> |e| Store(e)) {
+            continue
+        }
+        admitted = true
+        admit(mut top, r, Cand(key: clone(key), score: near))
+    }
+    list.clear(mut sections)
+    list.clear(mut kept)
+    Ok(admitted)
 }
 
 // The `k` rows nearest `q` among the rows `tx` sees, nearest first, with
@@ -350,18 +392,40 @@ type Kept {
 // pairs run out. The tail's rows are scored exactly. Until RERANK * k rows
 // are held, every allowed row of a probed cluster is scored exactly from
 // its code; after that only the rows whose 1-bit upper bound reaches the
-// worst score held. Each probed cluster fetches the sections of its kept
-// slots in one fetch_many, and no query reads the source.
-// With no image to read, or when a filter allows so few rows that reading
-// them all costs no more than probing, every row is scored exactly from the
-// source. A filter with no bit set returns no hits and reads nothing. A row
-// `filter` does not allow is skipped before it is scored (Store 3.3).
+// worst score held. No query of a published image reads the source.
+// With no image to read, or when a generation holds codes of another `code`
+// function, every row is scored exactly from the source. A filter with no
+// bit set returns no hits and reads nothing. A row `filter` does not allow
+// is skipped before it is scored (Store 3.3).
 pub fn query_ivf[K, V](
     tx: store.Tx,
     v: Ivf[K, V],
     q: List[i8],
     k: u64,
     probes: u32,
+    filter: Filter,
+) -> Result[List[Hit[K]], Error] {
+    search(tx, v, q, k, Some(probes), filter)
+}
+
+// The answer form A's `query` gives, read from the index: every cluster is
+// read, and every allowed row in it scored exactly.
+pub fn query_ivf_exact[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    q: List[i8],
+    k: u64,
+    filter: Filter,
+) -> Result[List[Hit[K]], Error] {
+    search(tx, v, q, k, None, filter)
+}
+
+fn search[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    q: List[i8],
+    k: u64,
+    probes: Option[u32],
     filter: Filter,
 ) -> Result[List[Hit[K]], Error] {
     if list.len(q) != v.dims {
@@ -374,7 +438,10 @@ pub fn query_ivf[K, V](
     if let Some(0) = passing {
         return Ok(list.new())
     }
-    let r = RERANK * k
+    let r = match probes {
+        Some(_) => RERANK * k,
+        None => k,
+    }
     let mut top: List[Cand] = list.new()
     let mut changed: List[Bytes] = list.new()
     let mut resume: Option[Bytes] = None
@@ -411,6 +478,7 @@ pub fn query_ivf[K, V](
         return Ok(list.new())
     }
     let prepared = prepare(v.metric, q)
+    let revision = code_revision(v)
     let projection = store.projection_row(tx, v.decl) ?=> |e| Store(e)
     let mut ids: List[u32] = list.new()
     for held in projection.generations {
@@ -424,6 +492,9 @@ pub fn query_ivf[K, V](
         let generation = ids[gi]
         let Some(meta) = store.fetch(tx, v.tables.gens, generation) ?=> |e| Store(e) else {
             continue
+        }
+        if meta.code != revision {
+            return exact_scan(tx, v, q, k, filter)
         }
         let mut of = list.len(lineals)
         for j in 0u64 .. list.len(lineals) {
@@ -447,14 +518,20 @@ pub fn query_ivf[K, V](
         }
         list.push(mut plans, GenPlan(id: generation, at: gi, lineage: of, fills: take fills))
     }
-    let asked: u64 = int.widen(probes)
-    let mut wide = asked
-    if let Some(p) = passing {
-        if exact_is_cheaper(indexed, clusters, v.dims, v.padded, k, asked, p) {
-            return exact_scan(tx, v, q, k, filter)
-        }
-        if indexed > 0 {
-            wide = asked * widening(indexed, p)
+    // The clusters to read, and whether a 1-bit bound may rule a row out.
+    let mut wide = clusters
+    let mut prune = false
+    if let Some(asked) = probes {
+        wide = int.widen(asked)
+        prune = true
+        if let Some(p) = passing {
+            if indexed != 0 {
+                wide *= widening(indexed, p)
+                if reads_nearly_all(indexed, clusters, k, wide, p) {
+                    wide = clusters
+                    prune = false
+                }
+            }
         }
     }
     let pairs = v.padded / 8
@@ -465,125 +542,140 @@ pub fn query_ivf[K, V](
         Dot => 1.0f64,
         L2 => 2.0f64,
     }
+    let ranked = ranked_pairs(plans, lineals)
+    let mut next = 0u64
     // A cluster counts toward the budget once it yields an allowed,
     // unmasked row, or is read against a full list. Past the budget, probe
     // outward only while fewer than k allowed rows are found.
     let mut counted = 0u64
-    for pair in ranked_pairs(plans, lineals) {
-        if counted >= wide && list.len(top) >= k {
-            break
-        }
-        let plan = view plans[pair.plan]
-        let lineal = view lineals[plan.lineage]
-        let generation = plan.id
-        let c32: u32 = int.narrow(pair.cluster)
-        let filled = plan.fills[pair.cluster]
-        let full = list.len(top) == r
-        let mut probe: Option[Probe] = None
-        let mut bar = 0.0f64
-        if full {
-            if list.len(rotated_q) == 0 {
-                rotated_q = rotate(rotation_signs(v.padded), v.padded, widened(q, v.padded))
+    while next < list.len(ranked) && (counted < wide || list.len(top) < k) {
+        // The planes of every cluster the budget is certain to reach, in
+        // one read.
+        let from = next
+        let mut keys: List[PlanesKey] = list.new()
+        let mut lots: List[Lot] = list.new()
+        while next < list.len(ranked)
+            && (next == from || next - from + counted < wide && list.len(keys) < READ_BLOCKS) {
+            let plan = view plans[ranked[next].plan]
+            let cluster = ranked[next].cluster
+            let filled = plan.fills[cluster]
+            for blk in 0u32 .. (filled + 31) / 32 {
+                list.push(mut keys, (plan.id, int.narrow(cluster), blk))
+                list.push(mut lots, Lot(at: plan.at, count: block_count(filled, blk)))
             }
-            let rotated_c = match lineal.id {
-                Some(
-                    lineage,
-                ) => match store.fetch(tx, v.tables.rotated, (lineage, c32)) ?=> |e| Store(e) {
-                    Some(take found) if list.len(found) == v.padded * 8 => Some(take found),
-                    _ => return Error(Store(MigrationFault)),
-                },
-                None => None,
-            }
-            probe = Some(probe_of(
-                v.metric,
-                q,
-                code_at(lineal.trained.centroids, pair.cluster, v.dims),
-                rotated_q,
-                rotated_c,
-                v.padded,
-            ))
-            bar = to_f64(top[r - 1].score)
+            next += 1
         }
-        let blocks = (filled + 31) / 32
-        let mut held: List[Bytes] = list.with_capacity(int.widen(blocks))
-        let mut kept: List[Kept] = list.new()
+        let planes = store.fetch_many(tx, v.tables.planes, keys) ?=> |e| Store(e)
         let mut sections: List[CodesKey] = list.new()
-        let mut cursor = store.range(
-            tx,
-            v.tables.planes,
-            Included((generation, c32, 0u32)),
-            Excluded((generation, c32, blocks)),
-        )
-            ?=> |e| Store(e)
-        for blk in 0u32 .. blocks {
-            let Some(
-                (at, take raw),
-            ) = (store.next_in(tx, mut cursor) ?=> |e| Store(e)) else {
-                return Error(Store(MigrationFault))
-            }
-            let count = block_count(filled, blk)
-            if at != (generation, c32, blk) || !whole_planes(raw, v.padded, count) {
-                return Error(Store(MigrationFault))
-            }
-            if let Some(p) = view probe {
-                list.truncate(mut lanes, 0)
-                scan_block(raw, p.luts, pairs, mut lanes)
-            }
-            let factors = pairs * BATCH
-            let mut last = slots * BATCH
-            for slot in 0u64 .. count {
-                if let Some(p) = view probe {
-                    let sum: i64 = int.widen(lanes[(slot % 2) * 16 + slot / 2])
-                    let pop: u32 = list.word_le(raw, factors + count * 24 + slot * 4)
-                    let turned = 2.0 * p.lo * to_f64(int.widen(pop)) + 2.0 * p.delta * to_f64(sum) -
-                        p.total
-                    let base = f64_at(raw, factors + slot * 8)
-                    let f = f64_at(raw, factors + (count + slot) * 8)
-                    let g = f64_at(raw, factors + (2 * count + slot) * 8)
-                    if float.lt(p.centre + base + m * (f * turned + g * p.norm), bar) {
-                        continue
+        let mut kept: List[Kept] = list.new()
+        let mut lot = 0u64
+        for i in from .. next {
+            let plan = view plans[ranked[i].plan]
+            let lineal = view lineals[plan.lineage]
+            let cluster = ranked[i].cluster
+            let end = lot + int.widen((plan.fills[cluster] + 31) / 32)
+            let mut probe: Option[Probe] = None
+            let mut bar = 0.0f64
+            let mut found = false
+            while lot < end {
+                let full = list.len(top) == r
+                if prune && full {
+                    bar = to_f64(top[r - 1].score)
+                    if let None = probe {
+                        if list.len(rotated_q) == 0 {
+                            rotated_q = rotate(
+                                rotation_signs(v.padded),
+                                v.padded,
+                                widened(q, v.padded),
+                            )
+                        }
+                        let rotated_c = rotated_centroid(tx, v, lineal.id, cluster) ?=> |e| Store(e)
+                        probe = Some(probe_of(
+                            v.metric,
+                            q,
+                            code_at(lineal.trained.centroids, cluster, v.dims),
+                            rotated_q,
+                            rotated_c,
+                            v.padded,
+                        ))
                     }
                 }
-                if !allowed_bytes(v, filter, slot_key(raw, v.padded, count, slot))? {
-                    continue
+                let raw = planes_at(planes, lot)?
+                let count = lots[lot].count
+                if !whole_planes(raw, v.padded, count) {
+                    return Error(Store(MigrationFault))
                 }
-                let part = slot / slots
-                if part != last {
-                    last = part
-                    list.push(mut sections, (generation, c32, blk, int.narrow(part)))
+                if let Some(p) = view probe {
+                    list.clear(mut lanes)
+                    scan_block(raw, p.luts, pairs, mut lanes)
                 }
-                list.push(
-                    mut kept,
-                    Kept(blk: int.widen(blk), slot: slot, section: list.len(sections) - 1),
-                )
+                let factors = pairs * BATCH
+                let mut last = BATCH
+                for slot in 0u64 .. count {
+                    if let Some(p) = view probe {
+                        let sum: i64 = int.widen(lanes[(slot % 2) * 16 + slot / 2])
+                        let pop: u32 = list.word_le(raw, factors + count * 24 + slot * 4)
+                        let turned = 2.0 * p.lo * to_f64(int.widen(pop))
+                            + 2.0 * p.delta * to_f64(sum) -
+                            p.total
+                        let base = f64_at(raw, factors + slot * 8)
+                        let f = f64_at(raw, factors + (count + slot) * 8)
+                        let g = f64_at(raw, factors + (2 * count + slot) * 8)
+                        if float.lt(p.centre + base + m * (f * turned + g * p.norm), bar) {
+                            continue
+                        }
+                    }
+                    if let Only(_) = filter {
+                        if !allowed_bytes(v, filter, slot_key(raw, v.padded, count, slot))? {
+                            continue
+                        }
+                    }
+                    let part = slot / slots
+                    if part != last {
+                        last = part
+                        let (generation, c, blk) = keys[lot]
+                        list.push(mut sections, (generation, c, blk, int.narrow(part)))
+                    }
+                    list.push(mut kept, Kept(lot: lot, slot: slot, section: list.len(sections) - 1))
+                }
+                lot += 1
+                // With no list to prune against, score as soon as the kept
+                // rows can fill one.
+                if prune && (lot == end || !full && list.len(top) + list.len(kept) >= r) {
+                    if score_kept(
+                        tx,
+                        v,
+                        prepared,
+                        ids,
+                        changed,
+                        planes,
+                        lots,
+                        mut sections,
+                        mut kept,
+                        mut top,
+                        r,
+                    )? {
+                        found = true
+                    }
+                }
             }
-            list.push(mut held, take raw)
+            if found || !prune || list.len(top) == r {
+                counted += 1
+            }
         }
-        let mut found = full
-        let codes = store.fetch_many(tx, v.tables.codes, sections) ?=> |e| Store(e)
-        for c in kept {
-            let within = c.slot % slots
-            let Some(section) = view codes[c.section] else {
-                return Error(Store(MigrationFault))
-            }
-            if list.len(section) < (within + 1) * v.dims {
-                return Error(Store(MigrationFault))
-            }
-            let near = score_prepared(prepared, code_at(section, within, v.dims))
-            let count = block_count(filled, int.narrow(c.blk))
-            let key = slot_key(held[c.blk], v.padded, count, c.slot)
-            if !enters(top, r, near, key) {
-                continue
-            }
-            if holds(changed, key) || (shadowed(tx, v, ids, plan.at, key) ?=> |e| Store(e)) {
-                continue
-            }
-            found = true
-            admit(mut top, r, Cand(key: clone(key), score: near))
-        }
-        if found {
-            counted += 1
-        }
+        let _ = score_kept(
+            tx,
+            v,
+            prepared,
+            ids,
+            changed,
+            planes,
+            lots,
+            mut sections,
+            mut kept,
+            mut top,
+            r,
+        )?
     }
     hits_of(v, top, k)
 }

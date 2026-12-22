@@ -34,9 +34,12 @@ pub type Shape {
 }
 
 // The lineage a generation's codes were encoded under. None is the
-// untrained lineage: one cluster whose centroid is zero.
+// untrained lineage: one cluster whose centroid is zero. `code` is the
+// revision of the function its codes came from, empty when the program holds
+// no revisions; a merge of codes from several keeps one that is out of date.
 type GenMeta: codec {
-    lineage: Option[u32]
+    lineage: Option[u32],
+    code: Bytes
 }
 
 // Where a generation holds a key: the generation, a cluster and a slot
@@ -523,6 +526,13 @@ fn ivf_code[K, V](v: Ivf[K, V], key: K, value: V) -> Result[List[i8], store.Erro
     Ok(take raw)
 }
 
+fn code_revision[K, V](v: Ivf[K, V]) -> Bytes {
+    match code.revision(v.extract) {
+        Some(hash) => clone(hash),
+        None => list.new(),
+    }
+}
+
 fn lineage_of[K, V](tx: store.Tx, v: Ivf[K, V], id: Option[u32]) -> Result[Trained, store.Error] {
     let Some(at) = id else {
         return Ok(untrained(v.dims))
@@ -545,6 +555,7 @@ fn generation_lineage[K, V](
     mut tx: store.Tx,
     v: Ivf[K, V],
     generation: u32,
+    take revision: Bytes,
 ) -> Result[Trained, store.Error] {
     if let Some(meta) = store.fetch(tx, v.tables.gens, generation)? {
         return lineage_of(tx, v, meta.lineage)
@@ -566,8 +577,25 @@ fn generation_lineage[K, V](
             chosen = Some(generation)
         }
     }
-    store.put(mut tx, v.tables.gens, generation, GenMeta(lineage: chosen))?
+    store.put(mut tx, v.tables.gens, generation, GenMeta(lineage: chosen, code: take revision))?
     lineage_of(tx, v, chosen)
+}
+
+// Centroid `cluster` of lineage `id`, rotated; None for the untrained one,
+// whose centroid is zero.
+fn rotated_centroid[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    id: Option[u32],
+    cluster: u64,
+) -> Result[Option[Bytes], store.Error] {
+    let Some(lineage) = id else {
+        return Ok(None)
+    }
+    match store.fetch(tx, v.tables.rotated, (lineage, int.narrow(cluster)))? {
+        Some(take found) if list.len(found) == v.padded * 8 => Ok(Some(take found)),
+        _ => Error(MigrationFault),
+    }
 }
 
 // Stores `trained` as lineage `id`, with each centroid rotated.
@@ -757,12 +785,7 @@ fn finish[K, V](mut tx: store.Tx, v: Ivf[K, V], take w: Writer) -> Result[(), st
             )?
         }
         if filled % 32 != 0 {
-            store.put(
-                mut tx,
-                v.tables.planes,
-                (w.generation, o.cluster, blk),
-                planes_of(o.block),
-            )?
+            store.put(mut tx, v.tables.planes, (w.generation, o.cluster, blk), planes_of(o.block))?
         }
     }
     let mut raw: Bytes = list.new()
@@ -801,7 +824,7 @@ fn ivf_apply[K, V](
         }
         let raw = ivf_code(v, delta.key, value)?
         if let None = lineage {
-            let t = generation_lineage(mut tx, v, delta.generation)?
+            let t = generation_lineage(mut tx, v, delta.generation, code_revision(v))?
             writer = Some(writer_of(tx, v, delta.generation, t.clusters)?)
             lineage = Some(take t)
         }
@@ -1059,7 +1082,16 @@ fn merge_lineage[K, V](
     if let Some(meta) = store.fetch(tx, v.tables.gens, merge.into)? {
         return lineage_of(tx, v, meta.lineage)
     }
-    let base = generation_lineage(mut tx, v, merge.into)?
+    let mut revision = code_revision(v)
+    for g in merge.inputs {
+        if let Some(take meta) = store.fetch(tx, v.tables.gens, g)? {
+            if meta.code != revision {
+                revision = clone(meta.code)
+                break
+            }
+        }
+    }
+    let base = generation_lineage(mut tx, v, merge.into, clone(revision))?
     let trained = match base.id {
         Some(id) => id != merge.into,
         None => false,
@@ -1071,7 +1103,12 @@ fn merge_lineage[K, V](
         return Ok(take base)
     }
     put_lineage(mut tx, v, merge.into, take derived)?
-    store.put(mut tx, v.tables.gens, merge.into, GenMeta(lineage: Some(merge.into)))?
+    store.put(
+        mut tx,
+        v.tables.gens,
+        merge.into,
+        GenMeta(lineage: Some(merge.into), code: take revision),
+    )?
     lineage_of(tx, v, Some(merge.into))
 }
 
@@ -1101,11 +1138,7 @@ fn ivf_merge[K, V](
         merge.inputs,
         start,
         limits,
-        scoped fn(
-            mut out: store.Tx,
-            key: Bytes,
-            take place: Place,
-        ) -> Result[u64, store.Error] {
+        scoped fn(mut out: store.Tx, key: Bytes, take place: Place) -> Result[u64, store.Error] {
             if store.contains(out, v.tables.places, (merge.into, clone(key)))? {
                 return Ok(0)
             }

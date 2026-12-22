@@ -12,38 +12,68 @@ fn ranks_before(score: i64, key: Bytes, c: Cand) -> bool {
     score > c.score || score == c.score && list.compare_bytes(key, c.key) == Less
 }
 
-// Whether a row of `score` and `key` belongs among the `r` best of `top`.
-fn enters(top: List[Cand], r: u64, score: i64, key: Bytes) -> bool {
-    list.len(top) < r || ranks_before(score, key, top[r - 1])
+// The rows a query holds: the `k` best with their keys, best first, and the
+// scores of the `r` best, whose lowest a 1-bit bound has to reach.
+type Best {
+    k: u64,
+    r: u64,
+    top: List[Cand],
+    scores: Heap[i64]
 }
 
-// Keeps the `r` best rows, best first.
-fn admit(mut top: List[Cand], r: u64, take c: Cand) {
-    if !enters(top, r, c.score, c.key) {
+fn no_rows(k: u64, r: u64) -> Best {
+    Best(k: k, r: r, top: list.new(), scores: heap.new())
+}
+
+// The `r`-th best score, once that many rows are held.
+fn bar_of(best: Best) -> Option[i64] {
+    if heap.len(best.scores) < best.r {
+        return None
+    }
+    match heap.peek(best.scores) {
+        Some(lowest) => Some(lowest),
+        None => None,
+    }
+}
+
+// Whether a row of `score` and `key` belongs among the `k` best.
+fn enters(best: Best, score: i64, key: Bytes) -> bool {
+    let count = list.len(best.top)
+    count < best.k || ranks_before(score, key, best.top[count - 1])
+}
+
+fn admit(mut best: Best, score: i64, key: Bytes) {
+    match bar_of(best) {
+        None => heap.push(mut best.scores, score),
+        Some(bar) => {
+            if score > bar {
+                let _ = heap.pop(mut best.scores)
+                heap.push(mut best.scores, score)
+            }
+        },
+    }
+    if !enters(best, score, key) {
         return
     }
     let mut lo = 0u64
-    let mut hi = list.len(top)
+    let mut hi = list.len(best.top)
     while lo < hi {
         let mid = (lo + hi) / 2
-        if ranks_before(c.score, c.key, top[mid]) {
+        if ranks_before(score, key, best.top[mid]) {
             hi = mid
         } else {
             lo = mid + 1
         }
     }
-    std.list.insert(mut top, lo, take c)
-    if list.len(top) > r {
-        list.truncate(mut top, r)
+    std.list.insert(mut best.top, lo, Cand(key: clone(key), score: score))
+    if list.len(best.top) > best.k {
+        list.truncate(mut best.top, best.k)
     }
 }
 
-fn hits_of[K, V](v: Ivf[K, V], top: List[Cand], k: u64) -> Result[List[Hit[K]], Error] {
+fn hits_of[K, V](v: Ivf[K, V], top: List[Cand]) -> Result[List[Hit[K]], Error] {
     let mut out: List[Hit[K]] = list.new()
     for c in top {
-        if list.len(out) == k {
-            break
-        }
         let key = std.codec.decode_key(store.key_codec(v.source), c.key) ?=> |e| Store(Decode(e))
         list.push(mut out, Hit(key: take key, score: c.score))
     }
@@ -336,8 +366,7 @@ fn score_kept[K, V](
     lots: List[Lot],
     mut sections: List[CodesKey],
     mut kept: List[Kept],
-    mut top: List[Cand],
-    r: u64,
+    mut best: Best,
 ) -> Result[bool, Error] {
     if list.len(kept) == 0 {
         return Ok(false)
@@ -354,18 +383,22 @@ fn score_kept[K, V](
             return Error(Store(MigrationFault))
         }
         let near = score_prepared(q, code_at(section, within, v.dims))
-        if list.len(top) == r && near < top[r - 1].score {
-            continue
+        let bar = bar_of(best)
+        if let Some(worst) = bar {
+            if near < worst {
+                continue
+            }
         }
         let lot = view lots[c.lot]
         let key = slot_key(planes_at(planes, c.lot)?, v.padded, lot.count, c.slot)
-        if !enters(top, r, near, key)
+        // A tie with the bar changes nothing unless the row is one of the k best.
+        if bar == Some(near) && !enters(best, near, key)
             || holds(changed, key)
             || (shadowed(tx, v, ids, lot.at, key) ?=> |e| Store(e)) {
             continue
         }
         admitted = true
-        admit(mut top, r, Cand(key: clone(key), score: near))
+        admit(mut best, near, key)
     }
     list.clear(mut sections)
     list.clear(mut kept)
@@ -432,7 +465,7 @@ fn search[K, V](
         Some(_) => RERANK * k,
         None => k,
     }
-    let mut top: List[Cand] = list.new()
+    let mut best = no_rows(k, r)
     let mut changed: List[Bytes] = list.new()
     let mut resume: Option[Bytes] = None
     loop {
@@ -453,8 +486,7 @@ fn search[K, V](
             if let Some(present) = view value {
                 if k != 0 && allows(filter, v.ordinal, key) {
                     let raw = exact_code(v, key, present)?
-                    let c = Cand(key: clone(encoded), score: score(v.metric, q, raw))
-                    admit(mut top, r, take c)
+                    admit(mut best, score(v.metric, q, raw), encoded)
                 }
             }
             list.push(mut changed, take encoded)
@@ -538,7 +570,7 @@ fn search[K, V](
     // unmasked row, or is read against a full list. Past the budget, probe
     // outward only while fewer than k allowed rows are found.
     let mut counted = 0u64
-    while next < list.len(ranked) && (counted < wide || list.len(top) < k) {
+    while next < list.len(ranked) && (counted < wide || list.len(best.top) < k) {
         // The planes of every cluster the budget is certain to reach, in
         // one read.
         let from = next
@@ -568,9 +600,10 @@ fn search[K, V](
             let mut bar = 0.0f64
             let mut found = false
             while lot < end {
-                let full = list.len(top) == r
-                if prune && full {
-                    bar = to_f64(top[r - 1].score)
+                let worst = bar_of(best)
+                let full = option.is_some(worst)
+                if let (true, Some(score)) = (prune, worst) {
+                    bar = to_f64(score)
                     if let None = probe {
                         if list.len(rotated_q) == 0 {
                             rotated_q = rotate(
@@ -631,7 +664,7 @@ fn search[K, V](
                 lot += 1
                 // With no list to prune against, score as soon as the kept
                 // rows can fill one.
-                if prune && (lot == end || !full && list.len(top) + list.len(kept) >= r) {
+                if prune && (lot == end || !full && heap.len(best.scores) + list.len(kept) >= r) {
                     if score_kept(
                         tx,
                         v,
@@ -642,14 +675,13 @@ fn search[K, V](
                         lots,
                         mut sections,
                         mut kept,
-                        mut top,
-                        r,
+                        mut best,
                     )? {
                         found = true
                     }
                 }
             }
-            if found || !prune || list.len(top) == r {
+            if found || !prune || option.is_some(bar_of(best)) {
                 counted += 1
             }
         }
@@ -663,9 +695,8 @@ fn search[K, V](
             lots,
             mut sections,
             mut kept,
-            mut top,
-            r,
+            mut best,
         )?
     }
-    hits_of(v, top, k)
+    hits_of(v, best.top)
 }

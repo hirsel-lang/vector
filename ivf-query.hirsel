@@ -105,6 +105,12 @@ type Probe {
     norm: f64
 }
 
+// The 4-bit code nearest `x * scale`, which lies in 0 .. 15: adding 2^52
+// rounds it into the low bits of the sum.
+fn level(x: i64, scale: f64) -> u64 {
+    float.to_bits64(to_f64(x) * scale + 4503599627370496.0) & 15
+}
+
 fn probe_of(
     metric: Metric,
     q: List[i8],
@@ -141,38 +147,22 @@ fn probe_of(
     }
     let lof = to_f64(lo)
     let delta = (to_f64(hi) - lof) / 15.0
-    let mut codes: List[u8] = list.with_capacity(padded)
-    for j in 0u64 .. padded {
-        let u = if float.eq(delta, 0.0) {
-            0i64
-        } else {
-            floor_i64((to_f64(residual[j]) - lof) / delta + 0.5)
-        }
-        list.push(
-            mut codes,
-            int.narrow(
-                if u > 15 {
-                    15i64
-                } else {
-                    u
-                },
-            ),
-        )
+    let scale = if float.eq(delta, 0.0) {
+        0.0f64
+    } else {
+        1.0 / delta
     }
-    let pairs = padded / 8
-    let mut luts: Bytes = list.with_capacity(pairs * 32)
-    for p in 0u64 .. pairs {
-        for half in 0u64 .. 2 {
-            for m in 0u64 .. 16 {
-                let mut s = 0u8
-                for i in 0u64 .. 4 {
-                    if (m >> i) & 1 == 1 {
-                        s += codes[p * 8 + half * 4 + i]
-                    }
-                }
-                list.push(mut luts, s)
-            }
-        }
+    let mut luts: Bytes = list.with_capacity(padded * 4)
+    let mut j = 0u64
+    while j < padded {
+        // Byte m of the two words is the sum of the codes whose bit is set
+        // in m, at most 60.
+        let low = level(residual[j] - lo, scale) * 0x0100010001000100u64
+            + level(residual[j + 1] - lo, scale) * 0x0101000001010000u64
+            + level(residual[j + 2] - lo, scale) * 0x0101010100000000u64
+        list.put_word_le(mut luts, low)
+        list.put_word_le(mut luts, low + level(residual[j + 3] - lo, scale) * 0x0101010101010101u64)
+        j += 4
     }
     Probe(
         luts: take luts,

@@ -331,14 +331,6 @@ fn to_f64(x: i64) -> f64 {
     float.from_int(x)
 }
 
-fn floor_i64(x: f64) -> i64 {
-    let converted: Result[i64, FloatError] = float.to_int(float.floor(x))
-    match converted {
-        Ok(n) => n,
-        Error(_) => 0i64,
-    }
-}
-
 // The RaBitQ code of one vector, prepared for L2, under lineage `t`: its nearest centroid, the
 // sign plane of its rotated residual, and the 1-bit estimator's factors.
 fn encode(

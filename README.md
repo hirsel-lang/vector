@@ -137,7 +137,7 @@ The projector folds the source into immutable generations (STORE-SPEC
   `4096 / dims` rows (at least 1, at most 32). A query scores a row from
   its section and reads only the sections that hold a row it kept.
 
-The IVF layout is 4:
+The IVF layout is 5:
 
 | Table | Key | Value |
 |---|---|---|
@@ -145,7 +145,7 @@ The IVF layout is 4:
 | `name.codes` | generation, cluster, block, section | the rows' raw codes, end to end |
 | `name.places` | generation, row key | the row's cluster and slot, or a mask |
 | `name.fills` | generation | each non-empty cluster and its row count |
-| `name.gens` | generation | its centroids' id and the revision of `code` |
+| `name.gens` | generation | its centroids' id, and the revision of `code`, `dims` and metric it was made with |
 | `name.centroids`, `name.rotated` | id; id, cluster | the centroids, and each one rotated |
 
 A Store that holds layout 3 (`name.scan_blocks`) is refused, and nothing in
@@ -156,6 +156,11 @@ such a Store, read its source rows with a program built on the release that
 wrote it, and put them into a fresh Store. This release cannot read them in
 place: a declaration that leaves the old tables out does not seal
 (`Undeclared`).
+
+A Store that holds layout 4 is refused too and stays as it was: it does not
+say which metric its factors are for. `declare_ivf` returns
+`Store(Missing("schema"))` under `Open` and `Store(Schema(offset))` under
+`Migrate`. Move it the same way.
 
 A delete is a mask. A merge writes each key's newest row among its
 inputs, read from its stored code, and encodes it again under the output's
@@ -170,7 +175,8 @@ it has `clusters` seeds. Training runs at a generation's first write, when
 no live generation has trained centroids and the source has at least
 `4 · clusters` rows. The training commit's step budget covers the scan
 and clustering. Until training, a generation uses one zero centroid.
-A newer generation takes the newest trained centroids of the same `code` revision.
+A newer generation takes the newest trained centroids of the same `code`
+revision and `dims`.
 
 A merge from the oldest generation folds the whole index, and it
 re-clusters when the data has drifted from the lineage. At its first page
@@ -202,26 +208,40 @@ merge that starts past the oldest generation folds only recent rows and
 keeps the lineage. The derivation is in the first page's commit, bounded
 by `steps` like the training commit.
 
-### Changing `code`
+### Changing `code`, `dims` or the metric
 
 A generation records the revision of the `code` function its codes came
-from. After `code` changes, a query finds a generation of another revision
-and scores every row exactly from the source. Its answers are correct, but it
-costs a scan of the whole table. Merges carry old codes along, so this does
-not end by itself. Ask for a rebuild once, after the declaration:
+from, `dims`, and the metric its factors are for. After one of them changes,
+a query finds a generation made under another declaration and scores every
+row exactly from the source. Its answers are correct, but it costs a scan of
+the whole table. Ask for a rebuild once, after the declaration:
 
 ```
 store.rebuild(mut db, vector.ivf_name(far))
 ```
 
-`store.tend` then folds the source again under the new function and trains
-new centroids. Queries stay exact until it publishes. Declare the change with
-`store.declare_migrate(mut db)`: on a Store reopened from disk,
+`store.tend` then folds the source again under the new declaration and
+trains new centroids. Queries stay exact until it publishes. Declare a new
+`code` with `store.declare_migrate(mut db)`: on a Store reopened from disk,
 `store.declare(db, Migrate)` returns `MigrationFault` when form A's index on
 the same table changes with it.
 
-A program assembled without function revisions cannot see the change. Rebuild
-after every change of `code` there, before the next query.
+Without a rebuild:
+
+- A merge keeps its inputs' codes, so after a change of `code` or `dims` the
+  scans do not end by themselves. If you go back to the first declaration
+  before new rows are folded, the index is read again.
+- A merge encodes for the metric in force, so after a change of metric alone
+  the scans end once merges have taken in every older generation. When that
+  is depends on the writes.
+- A generation never holds codes of two functions or lengths. A fold left
+  open across such a change, or a merge of generations from both sides of
+  it, gives a void generation: it takes no more rows, and queries scan until
+  a rebuild.
+
+A program assembled without function revisions cannot see a change of
+`code`. Rebuild after every one there, before the next query. It does see a
+change of `dims` or the metric.
 
 ### Querying
 
@@ -440,6 +460,12 @@ budget stops with it, never with fewer probes than the plan chose.
   change, reopens the store under the first function, and changes again.
   Until the rebuild every list is form A's. After it, queries read the index
   again at recall@10 of at least 0.95.
+- `ivf_setups` and `ivf_setup_walks` change `code`, `dims` and the metric
+  between puts, deletes, part folds, merges and rebuilds, in the orders known
+  to have failed and in 16 generated ones. After every step the exact query
+  must be the brute-force ranking and a query that reads every cluster must
+  find at least 95% of the best rows. After the last rebuild the index must
+  be read, with recall@10 of at least 0.95 at four probes.
 - `ivf_old_layout` declares form B over layout 3's tables. `Open` and
   `Migrate` refuse it as they refuse a Store that layout 3 wrote, and the
   source rows stay readable under the old declaration.

@@ -12,7 +12,12 @@ pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), 
             store.put(mut tx, env.tables.places, (1u32, b"a\x00"), Masked)?
             store.put(mut tx, env.tables.places, (2u32, b"a\x00"), At(2, 0, 0))?
             store.put(mut tx, env.tables.codes, (2u32, 0u32, 0u32, 0u32), b"\x0c")?
-            store.put(mut tx, env.tables.gens, 3u32, GenMeta(lineage: None, code: Some(list.new())))
+            store.put(
+                mut tx,
+                env.tables.gens,
+                3u32,
+                GenMeta(lineage: None, made: Some(made_now(env))),
+            )
         },
     )? else {
         fail("IVF merge seed did not commit")

@@ -2,7 +2,7 @@
 // entry index on the source table whose payload is each row's i8 code. It
 // is written in the row's own transaction, so a query reads exactly the
 // rows its transaction sees, and the store's builder backfills it.
-pub type Metric = Dot | L2
+pub type Metric: codec + key = Dot | L2
 
 // Shape is a form B shape that cannot be built: no dimensions, more than
 // 4096 once padded to a power of two, or no clusters.

@@ -216,3 +216,333 @@ fn ivf_code_change(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result
     result.unwrap(store.close(take last))
     Ok(())
 }
+
+// One declaration of form B over the points: what `code` returns of a row,
+// and the metric.
+type Setup {
+    part: Part,
+    metric: vector.Metric
+}
+
+type Part = Whole | Backward | Three | Half
+
+// A step of a sequence. `Rows(first, count)` puts rows, `Drop` deletes every
+// `n`-th row, `Tend(n)` runs `n` small quanta, so a fold or merge can stay
+// open, `Fold` and `Merge` stop once one is done, `Few` asks for the
+// recall of a few probes, read from the index, and `Even` for clusters of at
+// most twice an even share.
+type Move =
+    Bind(Setup)
+    | Rows(u64, u64)
+    | Drop(u64)
+    | Tend(u64)
+    | Fold
+    | Merge
+    | Settle
+    | Rebuild
+    | Few
+    | Even
+
+type Bound {
+    points: Points,
+    near: Near,
+    far: Far,
+    setup: Setup
+}
+
+fn head_of(value: List[i8], n: u64) -> List[i8] {
+    let mut out: List[i8] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut out, value[i])
+    }
+    take out
+}
+
+fn three_code(_key: u64, value: List[i8]) -> Result[List[i8], Capacity] {
+    Ok(head_of(value, 24))
+}
+
+fn half_code(_key: u64, value: List[i8]) -> Result[List[i8], Capacity] {
+    Ok(head_of(value, 16))
+}
+
+fn part_of(part: Part, value: List[i8]) -> List[i8] {
+    match part {
+        Whole => clone(value),
+        Backward => backward(value),
+        Three => head_of(value, 24),
+        Half => head_of(value, 16),
+    }
+}
+
+fn bind_setup(mut db: store.Db, setup: Setup) -> Bound waits {
+    let (extract, dims) = match setup.part {
+        Whole => (code.describe(row_code), 32u64),
+        Backward => (code.describe(backward_code), 32u64),
+        Three => (code.describe(three_code), 24u64),
+        Half => (code.describe(half_code), 16u64),
+    }
+    let shape = vector.Shape(dims: dims, clusters: 16, steps: 1099511627776u64)
+    let ordinal = code.describe(row_ordinal)
+    let (
+        points,
+        take near,
+        take far,
+    ) = bind_code(mut db, Migrate, setup.metric, extract, ordinal, shape)
+    Bound(points: points, near: take near, far: take far, setup: setup)
+}
+
+// Every query of `bound` against the brute-force ranking: the exact query is
+// it, and a query that reads all clusters, or with `few` four, returns
+// distinct present rows at their exact scores, in rank order, and loses at
+// most one hit in twenty.
+fn check_setup(db: store.Db, bound: Bound, rows: Model, few: bool, what: String) waits {
+    let mut seen: Model = list.new()
+    for row in rows {
+        list.push(
+            mut seen,
+            match row {
+                Some(c) => Some(part_of(bound.setup.part, c)),
+                None => None,
+            },
+        )
+    }
+    let mut wanted = 0u64
+    let mut found = 0u64
+    for i in 0u64 .. IVF_QUERIES {
+        let q = part_of(bound.setup.part, far_query(i))
+        let ranking = model_ranking(bound.setup.metric, seen, q)
+        let Ok(whole) = far_exact(db, bound.far, q, IVF_K) else {
+            fail("\(what): the exact query failed")
+        }
+        if !exact(whole, ranking, IVF_K) {
+            fail("\(what): the exact query is not the brute-force ranking")
+        }
+        let (k, probes) = if few {
+            (IVF_K, IVF_PROBES)
+        } else {
+            (1, 1024u32)
+        }
+        let Ok(hits) = far_look(db, bound.far, q, k, probes) else {
+            fail("\(what): a query failed")
+        }
+        if list.len(hits) != order.min(k, list.len(ranking)) {
+            fail("\(what): a query returned another number of hits")
+        }
+        for j in 0u64 .. list.len(hits) {
+            let Some(c) = view seen[hits[j].key] else {
+                fail("\(what): a query returned an absent row")
+            }
+            if hits[j].score != model_score(bound.setup.metric, q, c) {
+                fail("\(what): a hit's score is not its row's")
+            }
+            if j > 0
+                && (
+                    hits[j - 1].score < hits[j].score
+                        || (hits[j - 1].score == hits[j].score && hits[j - 1].key >= hits[j].key)
+                ) {
+                fail("\(what): hits are repeated or out of order")
+            }
+            if hits[j].score >= whole[list.len(hits) - 1].score {
+                found += 1
+            }
+        }
+        wanted += list.len(hits)
+    }
+    if found * 100 < wanted * 95 {
+        fail("\(what): \(found) of \(wanted) best rows found")
+    }
+}
+
+fn play(clock: Clock, random: Random, name: String, moves: List[Move]) waits {
+    let mut db = result
+        .unwrap(store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    ))
+    let mut bound = bind_setup(mut db, Setup(part: Whole, metric: L2))
+    let mut rows: Model = list.new()
+    let mut at = 0u64
+    for move in moves {
+        let what = "\(name), step \(at)"
+        let mut few = false
+        match move {
+            Bind(setup) => {
+                bound = bind_setup(mut db, setup)
+            },
+            Rows(first, count) => {
+                let from = order.min(first, list.len(rows))
+                put_centred(mut db, bound.points, bound.far, mut rows, from, count, 1000 * at)
+            },
+            Drop(n) => {
+                let mut steps: List[Step] = list.new()
+                for key in 0u64 .. list.len(rows) {
+                    if key % n == 0 {
+                        list.push(mut steps, Delete(key))
+                        rows[key] = None
+                    }
+                }
+                write_rows(mut db, bound.points, bound.far, take steps)
+            },
+            Tend(n) => {
+                for _ in 0u64 .. n {
+                    let limits = store.Limits(rows: 128, byte_limit: 1048576, postings: 128)
+                    if let Error(_) = store.tend(mut db, limits) {
+                        fail("\(what): a tend quantum failed")
+                    }
+                }
+            },
+            Fold => tend_until(mut db, false, what),
+            Merge => tend_until(mut db, true, what),
+            Settle => {
+                let _ = settle(mut db, bound.far)
+            },
+            Rebuild => {
+                let _ = result.unwrap(store.rebuild(mut db, vector.ivf_name(bound.far)))
+            },
+            Few => {
+                let q = part_of(bound.setup.part, far_query(0))
+                let planes = table_id(db, "far.planes")
+                let (_, _, probed) = probed_look(db, bound.near, bound.far, planes, q, IVF_PROBES)
+                if probed == 0 {
+                    fail("\(what): the index is not read")
+                }
+                few = true
+            },
+            Even => {
+                let (most, held) = result.unwrap(vector.ivf_fill_bound(db, bound.far))
+                if most * 8 > held {
+                    fail("\(what): a cluster holds \(most) of \(held) rows")
+                }
+            },
+        }
+        check_setup(db, bound, rows, few, what)
+        at += 1
+    }
+    if let Some(Few) = list.last(moves) {
+        check_lineages(db, bound.far)
+    }
+    result.unwrap(store.close(take db))
+}
+
+// Runs quanta until form B has finished a fold, or with `merge` a merge.
+fn tend_until(mut db: store.Db, merge: bool, what: String) waits {
+    for _ in 0u64 .. 256 {
+        let limits = store.Limits(rows: 4096, byte_limit: 16777216, postings: 4096)
+        let Ok(debt) = store.tend(mut db, limits) else {
+            fail("\(what): a tend quantum failed")
+        }
+        match view debt.did {
+            Projected("far", Folded(_) | Published(_)) if !merge => return (),
+            Projected("far", Merged(_)) if merge => return (),
+            _ => (),
+        }
+    }
+    fail("\(what): no such fold or merge ran")
+}
+
+fn any_setup(mut state: u64) -> Setup {
+    let parts: Inline[Part, 4] = [Whole, Backward, Three, Half]
+    Setup(
+        part: parts[draw(mut state) % 4],
+        metric: if draw(mut state) % 2 == 0 {
+            L2
+        } else {
+            Dot
+        },
+    )
+}
+
+// A sequence drawn from `seed` over two setups. It ends in a rebuild.
+fn walk(seed: u64) -> List[Move] {
+    let mut state = seed
+    let setups = [any_setup(mut state), any_setup(mut state)]
+    let mut moves: List[Move] = [Bind(setups[0]), Rows(0, 32 + draw(mut state) % 700), Settle]
+    for _ in 0u64 .. 12 {
+        let roll = draw(mut state) % 10
+        list.push(
+            mut moves,
+            if roll < 3 {
+                Rows(draw(mut state) % 1200, 1 + draw(mut state) % 400)
+            } else if roll < 4 {
+                Drop(2 + draw(mut state) % 9)
+            } else if roll < 6 {
+                Tend(1 + draw(mut state) % 6)
+            } else if roll < 7 {
+                Settle
+            } else {
+                Bind(setups[draw(mut state) % 2])
+            },
+        )
+    }
+    list.push(mut moves, Rebuild)
+    list.push(mut moves, Settle)
+    list.push(mut moves, Few)
+    take moves
+}
+
+/// bug: a generation is read as if made under the declaration in force when
+/// its factors are for another metric or its codes of another function or
+/// length. A merge that spans the change gives its output the wrong name, a
+/// fold or merge left open fails on every quantum, or centroids trained on one
+/// function's codes serve another's.
+/// oracle: brute-force ranking of the rows as the declaration sees them; rows
+/// lie evenly around 16 centres, so 16 fitted clusters hold even shares.
+@test
+fn ivf_setups(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let whole = Setup(part: Whole, metric: L2)
+    let dot = Setup(part: Whole, metric: Dot)
+    play(clock, random, "metric", [Rows(0, 1024), Settle, Bind(dot), Rebuild, Settle, Few])
+    let others: Inline[
+        Setup,
+        3,
+    ] = [dot, Setup(part: Half, metric: L2), Setup(part: Three, metric: L2)]
+    for other in others {
+        let mut moves: List[
+            Move,
+        ] = [Rows(0, 512), Settle, Rows(512, 600), Fold, Bind(other), Merge, Settle]
+        if other.metric == Dot {
+            list.push(mut moves, Few)
+        }
+        list.push(mut moves, Bind(whole))
+        list.push(mut moves, Settle)
+        play(clock, random, "a merge across the change", take moves)
+    }
+    // Sixteen generations too small to train on hold back the fold of the
+    // rows that make the table large enough, so the merge comes first.
+    let mut moves: List[Move] = list.new()
+    for n in 0u64 .. 16 {
+        list.push(mut moves, Rows(0, 40 - n))
+        list.push(mut moves, Fold)
+    }
+    let rest: List[
+        Move,
+    ] = [
+        Rows(40, 60),
+        Bind(Setup(part: Backward, metric: L2)),
+        Merge,
+        Bind(whole),
+        Rows(100, 1500),
+        Fold,
+        Few,
+        Even,
+    ]
+    for move in rest {
+        list.push(mut moves, move)
+    }
+    play(clock, random, "training in a merge", take moves)
+    Ok(())
+}
+
+/// bug: ivf_setups' bugs in orders of puts, deletes, part folds, merges and
+/// declarations nobody thought of, or a rebuild that does not end them or
+/// leaves centroids of another width behind.
+/// oracle: as ivf_setups.
+@test
+fn ivf_setup_walks(clock: Clock, random: Random) -> Result[(), ()] waits {
+    for seed in 1u64 .. 17 {
+        play(clock, random, "walk \(seed)", walk(seed))
+    }
+    Ok(())
+}

@@ -1229,6 +1229,28 @@ fn ivf_drift(clock: Clock, random: Random) -> Result[(), ()] waits {
     Ok(())
 }
 
+// The lineages stored are those live generations name, each with one rotated
+// centroid per cluster.
+fn check_lineages(db: store.Db, far: Far) waits {
+    let (stored, turned, named) = result.unwrap(vector.ivf_lineage_audit(db, far))
+    if list.len(stored) != list.len(named) {
+        fail("lineage law: the stored lineages are not the ones live generations name")
+    }
+    for i in 0u64 .. list.len(named) {
+        if stored[i].0 != named[i] {
+            fail("lineage law: a stored lineage is not one a live generation names")
+        }
+    }
+    if list.len(turned) != list.len(stored) {
+        fail("lineage law: the rotated centroids belong to other lineages than the stored ones")
+    }
+    for i in 0u64 .. list.len(stored) {
+        if turned[i].0 != stored[i].0 || turned[i].1 != stored[i].1 {
+            fail("lineage law: a lineage does not hold one rotated centroid per cluster")
+        }
+    }
+}
+
 /// bug: dropping a generation that encodes under a lineage it inherited
 /// never releases that lineage, so a lineage and its rotated centroids
 /// outlive the last generation that names it.
@@ -1273,23 +1295,7 @@ fn ivf_lineage_release(clock: Clock, random: Random) -> Result[(), ()] waits {
             let _ = settle(mut db, far)
         }
     }
-    let (stored, turned, named) = result.unwrap(vector.ivf_lineage_audit(db, far))
-    if list.len(stored) != list.len(named) {
-        fail("lineage law: the stored lineages are not the ones live generations name")
-    }
-    for i in 0u64 .. list.len(named) {
-        if stored[i].0 != named[i] {
-            fail("lineage law: a stored lineage is not one a live generation names")
-        }
-    }
-    if list.len(turned) != list.len(stored) {
-        fail("lineage law: the rotated centroids belong to other lineages than the stored ones")
-    }
-    for i in 0u64 .. list.len(stored) {
-        if turned[i].0 != stored[i].0 || turned[i].1 != stored[i].1 {
-            fail("lineage law: a lineage does not hold one rotated centroid per cluster")
-        }
-    }
+    check_lineages(db, far)
     result.unwrap(store.close(take db))
     Ok(())
 }

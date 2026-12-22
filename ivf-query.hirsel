@@ -393,8 +393,8 @@ fn score_kept[K, V](
 // are held, every allowed row of a probed cluster is scored exactly from
 // its code; after that only the rows whose 1-bit upper bound reaches the
 // worst score held. No query of a published image reads the source.
-// With no image to read, or when a generation holds codes of another `code`
-// function, every row is scored exactly from the source. A filter with no
+// With no image to read, or when a generation was made under another `code`,
+// `dims` or metric, every row is scored exactly from the source. A filter with no
 // bit set returns no hits and reads nothing. A row `filter` does not allow
 // is skipped before it is scored (Store 3.3).
 pub fn query_ivf[K, V](
@@ -478,7 +478,7 @@ fn search[K, V](
         return Ok(list.new())
     }
     let prepared = prepare(v.metric, q)
-    let revision = Some(code_revision(v))
+    let now = Some(made_now(v))
     let projection = store.projection_row(tx, v.decl) ?=> |e| Store(e)
     let mut ids: List[u32] = list.new()
     for held in projection.generations {
@@ -493,7 +493,7 @@ fn search[K, V](
         let Some(meta) = store.fetch(tx, v.tables.gens, generation) ?=> |e| Store(e) else {
             continue
         }
-        if meta.code != revision {
+        if meta.made != now {
             return exact_scan(tx, v, q, k, filter)
         }
         let mut of = list.len(lineals)

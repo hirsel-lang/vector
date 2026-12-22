@@ -33,14 +33,22 @@ pub type Shape {
     steps: u64
 }
 
-// The lineage a generation's codes were encoded under. None is the
-// untrained lineage: one cluster whose centroid is zero. `code` is the
-// revision of the function its codes came from, empty when the program holds
-// no revisions, and None once it holds codes of several: a program that goes
-// back to one of them must not read the others' as its own.
+// What a generation was made with: the revision of the function its codes
+// came from (empty when the program holds no revisions), their length, and
+// the metric of its factors.
+type Made: codec + key {
+    code: Bytes,
+    dims: u64,
+    metric: Metric
+}
+
+// `lineage` is the one a generation's codes were encoded under; None is the
+// untrained lineage: one cluster whose centroid is zero. A generation whose
+// `made` is None is void: its codes would be of several functions or lengths,
+// so nothing reads it or adds to it, and a merge that takes it in is void.
 type GenMeta: codec {
     lineage: Option[u32],
-    code: Option[Bytes]
+    made: Option[Made]
 }
 
 // Where a generation holds a key: the generation, a cluster and a slot
@@ -527,11 +535,26 @@ fn ivf_code[K, V](v: Ivf[K, V], key: K, value: V) -> Result[List[i8], store.Erro
     Ok(take raw)
 }
 
-fn code_revision[K, V](v: Ivf[K, V]) -> Bytes {
-    match code.revision(v.extract) {
+// What a generation started now is made with.
+fn made_now[K, V](v: Ivf[K, V]) -> Made {
+    let revision = match code.revision(v.extract) {
         Some(hash) => clone(hash),
         None => list.new(),
     }
+    Made(code: take revision, dims: v.dims, metric: v.metric)
+}
+
+fn same_codes(a: Made, b: Made) -> bool {
+    a.dims == b.dims && a.code == b.code
+}
+
+// The index as `made` declares it. Its `code` is still the program's.
+fn made_as[K, V](v: Ivf[K, V], made: Made) -> Ivf[K, V] {
+    let mut out = clone(v)
+    out.dims = made.dims
+    out.padded = padded_dims(made.dims)
+    out.metric = made.metric
+    take out
 }
 
 fn lineage_of[K, V](tx: store.Tx, v: Ivf[K, V], id: Option[u32]) -> Result[Trained, store.Error] {
@@ -548,47 +571,78 @@ fn lineage_of[K, V](tx: store.Tx, v: Ivf[K, V], id: Option[u32]) -> Result[Train
     Ok(Trained(id: Some(at), clusters: clusters, centroids: take found))
 }
 
-// The lineage generation `generation` encodes under, chosen at its first
-// write: the newest lineage of the live generations that was trained on codes
-// of the same function, or on any for codes of several; with none, a new one
-// trained from the source (stored under this generation's id) once the source
-// has enough rows; else the untrained one.
-fn generation_lineage[K, V](
+// Starts a generation of `v`, made with `made`, and chooses the lineage it
+// encodes under: the newest one of the live generations that was trained on
+// the same codes; with none and `trains`, a new one trained from the source
+// (stored under this generation's id) once the source has enough rows; else
+// the untrained one.
+fn start_generation[K, V](
     mut tx: store.Tx,
     v: Ivf[K, V],
     generation: u32,
-    take revision: Option[Bytes],
+    take made: Made,
+    trains: bool,
 ) -> Result[Trained, store.Error] {
-    if let Some(meta) = store.fetch(tx, v.tables.gens, generation)? {
-        if meta.code != revision && option.is_some(meta.code) {
-            store.put(
-                mut tx,
-                v.tables.gens,
-                generation,
-                GenMeta(lineage: meta.lineage, code: None),
-            )?
-        }
-        return lineage_of(tx, v, meta.lineage)
-    }
     let row = store.projection_row(tx, v.decl)?
     let mut chosen: Option[u32] = None
     for j in 0u64 .. list.len(row.generations) {
         let id = row.generations[list.len(row.generations) - 1 - j].id
         if let Some(meta) = store.fetch(tx, v.tables.gens, id)? {
-            if option.is_some(meta.lineage) && (meta.code == revision || option.is_none(revision)) {
-                chosen = meta.lineage
-                break
+            if let Some(held) = view meta.made {
+                if option.is_some(meta.lineage) && same_codes(held, made) {
+                    chosen = meta.lineage
+                    break
+                }
             }
         }
     }
-    if let None = chosen {
+    if trains && option.is_none(chosen) {
         if let Some(take trained) = train(tx, v)? {
             put_lineage(mut tx, v, generation, take trained)?
             chosen = Some(generation)
         }
     }
-    store.put(mut tx, v.tables.gens, generation, GenMeta(lineage: chosen, code: take revision))?
+    let meta = GenMeta(lineage: chosen, made: Some(take made))
+    store.put(mut tx, v.tables.gens, generation, take meta)?
     lineage_of(tx, v, chosen)
+}
+
+// The index as an existing generation was made, and its lineage; None when
+// it is void.
+fn held_generation[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    meta: GenMeta,
+) -> Result[Option[(Ivf[K, V], Trained)], store.Error] {
+    let Some(made) = view meta.made else {
+        return Ok(None)
+    }
+    let as_made = made_as(v, made)
+    let t = lineage_of(tx, as_made, meta.lineage)?
+    Ok(Some((take as_made, take t)))
+}
+
+// The index and lineage a fold writes `generation` with, or None when it is
+// void. A fold left open under other codes cannot take the current ones, so
+// its generation turns void. Under another metric it goes on as it began.
+fn fold_generation[K, V](
+    mut tx: store.Tx,
+    v: Ivf[K, V],
+    generation: u32,
+) -> Result[Option[(Ivf[K, V], Trained)], store.Error] {
+    let now = made_now(v)
+    let Some(meta) = store.fetch(tx, v.tables.gens, generation)? else {
+        let t = start_generation(mut tx, v, generation, take now, true)?
+        return Ok(Some((clone(v), take t)))
+    }
+    if let Some(made) = view meta.made {
+        if !same_codes(made, now) {
+            let void = GenMeta(lineage: meta.lineage, made: None)
+            store.put(mut tx, v.tables.gens, generation, take void)?
+            return Ok(None)
+        }
+    }
+    held_generation(tx, v, meta)
 }
 
 // Centroid `cluster` of lineage `id`, rotated; None for the untrained one,
@@ -813,17 +867,22 @@ fn finish[K, V](mut tx: store.Tx, v: Ivf[K, V], take w: Writer) -> Result[(), st
 // left as it is, so a rerun changes nothing. Each change's postings count
 // toward the page's postings limit (TEND-3): one code for a present row,
 // none for a mask or a key the generation already places. The page reads
-// the generation's lineage and fills once, at its first present row.
+// the generation's lineage and fills once, at its first present row. A void
+// generation takes its changes and writes none.
 fn ivf_apply[K, V](
     mut tx: store.Tx,
     v: Ivf[K, V],
     mut page: store.FoldPage[K, V],
 ) -> Result[(), store.Error] {
-    let rotation = rotation_signs(v.padded)
-    let mut lineage: Option[Trained] = None
+    let mut rotation: List[i64] = list.new()
+    let mut target: Option[(Ivf[K, V], Trained)] = None
     let mut writer: Option[Writer] = None
+    let mut void = false
     let mut written = 0u64
     while let Some(delta) = store.next_change(mut page, written)? {
+        if void {
+            continue
+        }
         let key = key_bytes(v, delta.key)
         if store.contains(tx, v.tables.places, (delta.generation, clone(key)))? {
             continue
@@ -832,25 +891,29 @@ fn ivf_apply[K, V](
             store.put(mut tx, v.tables.places, (delta.generation, take key), Masked)?
             continue
         }
-        let raw = ivf_code(v, delta.key, value)?
-        if let None = lineage {
-            let t = generation_lineage(mut tx, v, delta.generation, Some(code_revision(v)))?
-            writer = Some(writer_of(tx, v, delta.generation, t.clusters)?)
-            lineage = Some(take t)
+        if let None = target {
+            let Some((take made, take t)) = fold_generation(mut tx, v, delta.generation)? else {
+                void = true
+                continue
+            }
+            writer = Some(writer_of(tx, made, delta.generation, t.clusters)?)
+            rotation = rotation_signs(made.padded)
+            target = Some((take made, take t))
         }
-        let Some(t) = view lineage else {
+        let Some((made, t)) = view target else {
             return Error(MigrationFault)
         }
-        let e = encode(t, v.metric, v.dims, v.padded, rotation, prepare(L2, raw))
+        let raw = ivf_code(v, delta.key, value)?
+        let e = encode(t, made.metric, made.dims, made.padded, rotation, prepare(L2, raw))
         if let Some(mut w) = writer {
-            append(mut tx, v, mut w, take key, raw, take e)?
+            append(mut tx, made, mut w, take key, raw, take e)?
         }
         written += 1
     }
-    let Some(take w) = take writer else {
-        return Ok(())
+    if let (Some(take w), Some((made, _))) = (take writer, view target) {
+        finish(mut tx, made, take w)?
     }
-    finish(mut tx, v, take w)
+    Ok(())
 }
 
 // ---- Re-clustering at merge. A merge from the oldest generation folds
@@ -1079,50 +1142,63 @@ fn derive_lineage[K, V](
     Ok(Some(take centroids))
 }
 
-// The lineage a merge's output encodes under, chosen at its first page and
-// stored with it, so every later page and a merge resumed after a restart
-// read the same one. It is generation_lineage's choice, except that a
-// merge from the oldest generation over a trained lineage derives a new
-// lineage (stored under the output's id) when derive_lineage finds one.
-fn merge_lineage[K, V](
+// The index and lineage a merge writes its output with, chosen at its first
+// page and stored with it, so every later page and a merge resumed after a
+// restart or another declaration read the same ones. The output keeps its
+// inputs' codes, so it is made with their `code` and `dims`, and encodes them
+// for the current metric. None when it is void: an input is, or two hold
+// different codes. The lineage is start_generation's choice, which trains
+// only when the program still gives the inputs' codes, except that a merge
+// from the oldest generation over a trained lineage derives a new lineage
+// (stored under the output's id) when derive_lineage finds one.
+fn merge_generation[K, V](
     mut tx: store.Tx,
     v: Ivf[K, V],
     merge: store.Merge,
-) -> Result[Trained, store.Error] {
+) -> Result[Option[(Ivf[K, V], Trained)], store.Error] {
     if let Some(meta) = store.fetch(tx, v.tables.gens, merge.into)? {
-        return lineage_of(tx, v, meta.lineage)
+        return held_generation(tx, v, meta)
     }
-    let mut revision = Some(code_revision(v))
-    let mut first = true
+    let mut inputs: Option[Made] = None
     for g in merge.inputs {
-        if let Some(take meta) = store.fetch(tx, v.tables.gens, g)? {
-            if first {
-                revision = clone(meta.code)
-                first = false
-            } else if meta.code != revision {
-                revision = None
-            }
+        let Some(meta) = store.fetch(tx, v.tables.gens, g)? else {
+            continue
         }
+        let agrees = match (view meta.made, view inputs) {
+            (Some(made), Some(first)) => same_codes(made, first),
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+        if !agrees {
+            store.put(mut tx, v.tables.gens, merge.into, GenMeta(lineage: None, made: None))?
+            return Ok(None)
+        }
+        inputs = clone(meta.made)
     }
-    let base = generation_lineage(mut tx, v, merge.into, clone(revision))?
+    let Some(take kept) = take inputs else {
+        // The inputs hold masks alone.
+        return Ok(Some((clone(v), untrained(v.dims))))
+    }
+    let mut made = take kept
+    made.metric = v.metric
+    let trains = same_codes(made, made_now(v))
+    let as_made = made_as(v, made)
+    let base = start_generation(mut tx, as_made, merge.into, clone(made), trains)?
     let trained = match base.id {
         Some(id) => id != merge.into,
         None => false,
     }
     if merge.masks || !trained {
-        return Ok(take base)
+        return Ok(Some((take as_made, take base)))
     }
-    let Some(take derived) = derive_lineage(tx, v, merge.inputs, base)? else {
-        return Ok(take base)
+    let Some(take derived) = derive_lineage(tx, as_made, merge.inputs, base)? else {
+        return Ok(Some((take as_made, take base)))
     }
-    put_lineage(mut tx, v, merge.into, take derived)?
-    store.put(
-        mut tx,
-        v.tables.gens,
-        merge.into,
-        GenMeta(lineage: Some(merge.into), code: take revision),
-    )?
-    lineage_of(tx, v, Some(merge.into))
+    put_lineage(mut tx, as_made, merge.into, take derived)?
+    let meta = GenMeta(lineage: Some(merge.into), made: Some(take made))
+    store.put(mut tx, v.tables.gens, merge.into, take meta)?
+    let t = lineage_of(tx, as_made, Some(merge.into))?
+    Ok(Some((take as_made, take t)))
 }
 
 fn successor(key: Bytes) -> Bytes {
@@ -1143,7 +1219,9 @@ fn ivf_merge[K, V](
         Some(raw) => Included(clone(raw)),
         None => Unbounded,
     }
-    let t = merge_lineage(mut tx, v, merge)?
+    let Some((made, t)) = merge_generation(mut tx, v, merge)? else {
+        return Ok(None)
+    }
     let found: Log[(Bytes, Spot)] = log.new()
     let last = store.merge_generations(
         mut tx,
@@ -1177,14 +1255,14 @@ fn ivf_merge[K, V](
         list.push(mut spots, spot)
     }
     if list.len(keys) != 0 {
-        let rotation = rotation_signs(v.padded)
-        let mut w = writer_of(tx, v, merge.into, t.clusters)?
-        let codes = codes_of(tx, v, spots)?
+        let rotation = rotation_signs(made.padded)
+        let mut w = writer_of(tx, made, merge.into, t.clusters)?
+        let codes = codes_of(tx, made, spots)?
         for i in 0u64 .. list.len(keys) {
-            let e = encode(t, v.metric, v.dims, v.padded, rotation, prepare(L2, codes[i]))
-            append(mut tx, v, mut w, clone(keys[i]), codes[i], take e)?
+            let e = encode(t, made.metric, made.dims, made.padded, rotation, prepare(L2, codes[i]))
+            append(mut tx, made, mut w, clone(keys[i]), codes[i], take e)?
         }
-        finish(mut tx, v, take w)?
+        finish(mut tx, made, take w)?
     }
     match last {
         Some(key) => Ok(Some(successor(key))),
@@ -1246,12 +1324,9 @@ fn ivf_drop[K, V](
     if lineage_in_use(tx, v, lineage)? {
         return Ok(false)
     }
-    if let Some(trained) = store.fetch(tx, v.tables.lineages, lineage)? {
-        let _ = store.delete(mut tx, v.tables.lineages, lineage)?
-        for c in 0u64 .. list.len(trained) / v.dims {
-            let _ = store.delete(mut tx, v.tables.rotated, (lineage, int.narrow(c)))?
-        }
-    }
+    let _ = store.delete(mut tx, v.tables.lineages, lineage)?
+    let mut centroids = 18446744073709551615u64
+    drop_rows(mut tx, v.tables.rotated, (lineage, 0), (lineage + 1, 0), mut centroids)?
     Ok(false)
 }
 

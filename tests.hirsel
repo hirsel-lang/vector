@@ -357,7 +357,7 @@ fn wide_extremes(clock: Clock, random: Random, metric: vector.Metric, dims: u64)
 
 /// bug: arithmetic that is not widened before it subtracts or multiplies
 /// overflows at 127 and -128, a packet sum kept in 32 bits overflows past
-/// 132,096 elements of the greatest gap, a tail shorter than a packet is
+/// 264,192 elements of the greatest gap, a tail shorter than a packet is
 /// dropped, and a code of another length is scored.
 /// oracle: widened integer arithmetic over the hand-chosen i8 extremes and mismatched lengths.
 @test
@@ -404,7 +404,7 @@ fn extremes(clock: Clock, random: Random) -> Result[(), ()] waits {
     }
     result.unwrap(store.close(take db))
     let metrics: Inline[vector.Metric, 2] = [Dot, L2]
-    let widths: Inline[u64, 3] = [15, 47, 132160]
+    let widths: Inline[u64, 3] = [15, 63, 264255]
     for metric in metrics {
         for dims in widths {
             wide_extremes(clock, random, metric, dims)

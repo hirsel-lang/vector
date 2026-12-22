@@ -1,7 +1,7 @@
-// A query laid out for packets of 16 codes. A code's bytes are read offset
-// by 128, as unsigned: `lifted` holds the query the same way for L2, and
-// `split` its even then odd codes widened to 16 bits for Dot, where the
-// offset adds `offset` to the sum.
+// A query laid out for packets of 32 codes, and one of 16 where 16 or more are
+// left. A code's bytes are read offset by 128, as unsigned: `lifted` holds the
+// query the same way for L2, and `split` each packet's even then odd codes
+// widened to 16 bits for Dot, where the offset adds `offset` to the sum.
 type Prepared {
     metric: Metric,
     codes: List[i8],
@@ -10,11 +10,13 @@ type Prepared {
     offset: i64
 }
 
-// An i32 lane gains at most 4 × 255² from one packet of 16 codes.
-const PACKETS: u64 = 4096
+// Codes one accumulator takes: an i32 lane gains at most 4 × 255² a packet.
+const RUN: u64 = 131072
 
 fn prepare(metric: Metric, codes: List[i8]) -> Prepared {
-    let whole = list.len(codes) / 16 * 16
+    let count = list.len(codes)
+    let whole = count / 16 * 16
+    let wide = count / 32 * 32
     let mut lifted: Bytes = list.new()
     let mut split: Bytes = list.new()
     let mut offset = 0i64
@@ -27,17 +29,21 @@ fn prepare(metric: Metric, codes: List[i8]) -> Prepared {
         },
         Dot => {
             for i in 0u64 .. whole {
-                let half = i % 16
-                let from = if half < 8 {
-                    2 * half
+                let size = if i < wide {
+                    32u64
                 } else {
-                    2 * half - 15
+                    16
                 }
-                let a = codes[i - half + from]
-                let wide: i64 = int.widen(a)
-                list.push(mut split, int.truncate(wide))
-                list.push(mut split, int.truncate(wide >> 8))
-                offset += wide * 128
+                let within = i % size
+                let from = if within < size / 2 {
+                    2 * within
+                } else {
+                    2 * within + 1 - size
+                }
+                let x: i64 = int.widen(codes[i - within + from])
+                list.push(mut split, int.truncate(x))
+                list.push(mut split, int.truncate(x >> 8))
+                offset += x * 128
             }
         },
     }
@@ -50,8 +56,8 @@ fn prepare(metric: Metric, codes: List[i8]) -> Prepared {
     )
 }
 
-fn lane_total(acc: Simd[i32, 4]) -> i64 {
-    let mut lanes: Inline[i32, 4] = [0, 0, 0, 0]
+fn lane_total(acc: Simd[i32, 8]) -> i64 {
+    let mut lanes: Inline[i32, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     inline.set_lanes(mut lanes, 0, acc)
     let mut total = 0i64
     for lane in lanes {
@@ -81,51 +87,91 @@ fn score_bytes(metric: Metric, q: List[i8], code: Bytes, from: u64) -> i64 {
     total
 }
 
+// The sum over the packet of 16 codes at `at`, which no packet of 32 takes.
+fn score_packet(q: Prepared, code: Bytes, at: u64) -> i64 {
+    let flip: Simd[u8, 16] = simd.splat(128u8)
+    let low: Simd[i16, 8] = simd.splat(255i16)
+    let c = (list.lanes(code, at) : Simd[u8, 16]) ^ flip
+    let mut lanes: Inline[i32, 4] = [0, 0, 0, 0]
+    match q.metric {
+        L2 => {
+            let a: Simd[u8, 16] = list.lanes(q.lifted, at)
+            let gap = simd.saturating_sub(a, c) | simd.saturating_sub(c, a)
+            let even = (simd.cast(gap) : Simd[i16, 8]) & low
+            let odd = (simd.cast((simd.cast(gap) : Simd[u64, 2]) >> 8) : Simd[i16, 8]) & low
+            let sum = simd.wrapping_add(simd.madd_i16(even, even), simd.madd_i16(odd, odd))
+            inline.set_lanes(mut lanes, 0, sum)
+        },
+        Dot => {
+            let a: Simd[u8, 16] = list.lanes(q.split, at * 2)
+            let b: Simd[u8, 16] = list.lanes(q.split, at * 2 + 16)
+            let even = (simd.cast(c) : Simd[i16, 8]) & low
+            let odd = (simd.cast((simd.cast(c) : Simd[u64, 2]) >> 8) : Simd[i16, 8]) & low
+            let sum = simd.wrapping_add(
+                simd.madd_i16((simd.cast(a) : Simd[i16, 8]), even),
+                simd.madd_i16((simd.cast(b) : Simd[i16, 8]), odd),
+            )
+            inline.set_lanes(mut lanes, 0, sum)
+        },
+    }
+    let mut total = 0i64
+    for lane in lanes {
+        let wide: i64 = int.widen(lane)
+        total += wide
+    }
+    match q.metric {
+        L2 => 0 - total,
+        Dot => total,
+    }
+}
+
 // `score_bytes` of the whole code, by packets.
 fn score_prepared(q: Prepared, code: Bytes) -> i64 {
     let count = list.len(q.codes)
-    let packets = count / 16
-    let flip: Simd[u8, 16] = simd.splat(128u8)
-    let low: Simd[i16, 8] = simd.splat(255i16)
-    let odd: Simd[
-        u8,
-        16,
-    ] = simd.from([1u8, 128, 3, 128, 5, 128, 7, 128, 9, 128, 11, 128, 13, 128, 15, 128])
+    let whole = count / 32 * 32
+    let flip: Simd[u8, 32] = simd.splat(128u8)
+    let low: Simd[i16, 16] = simd.splat(255i16)
     let mut sum = 0i64
-    let mut p = 0u64
-    while p < packets {
-        let end = std.order.min(p + PACKETS, packets)
-        let mut acc: Simd[i32, 4] = simd.splat(0i32)
+    let mut at = 0u64
+    while at < whole {
+        let end = std.order.min(at + RUN, whole)
+        let mut acc: Simd[i32, 8] = simd.splat(0i32)
         match q.metric {
             L2 => {
-                for at in p .. end {
-                    let c = (list.lanes(code, at * 16) : Simd[u8, 16]) ^ flip
-                    let a: Simd[u8, 16] = list.lanes(q.lifted, at * 16)
+                while at < end {
+                    let c = (list.lanes(code, at) : Simd[u8, 32]) ^ flip
+                    let a: Simd[u8, 32] = list.lanes(q.lifted, at)
                     let gap = simd.saturating_sub(a, c) | simd.saturating_sub(c, a)
-                    let even = (simd.cast(gap) : Simd[i16, 8]) & low
-                    let rest: Simd[i16, 8] = simd.cast(simd.swizzle(gap, odd))
+                    let even = (simd.cast(gap) : Simd[i16, 16]) & low
+                    let odd = (simd.cast((simd.cast(gap) : Simd[u64, 4]) >> 8) : Simd[i16, 16])
+                        & low
                     acc = simd.wrapping_add(acc, simd.madd_i16(even, even))
-                    acc = simd.wrapping_add(acc, simd.madd_i16(rest, rest))
+                    acc = simd.wrapping_add(acc, simd.madd_i16(odd, odd))
+                    at += 32
                 }
                 sum -= lane_total(acc)
             },
             Dot => {
-                for at in p .. end {
-                    let c = (list.lanes(code, at * 16) : Simd[u8, 16]) ^ flip
-                    let even = (simd.cast(c) : Simd[i16, 8]) & low
-                    let rest: Simd[i16, 8] = simd.cast(simd.swizzle(c, odd))
-                    let a: Simd[i16, 8] = simd.cast((list.lanes(q.split, at * 32) : Simd[u8, 16]))
-                    let b: Simd[
-                        i16,
-                        8,
-                    ] = simd.cast((list.lanes(q.split, at * 32 + 16) : Simd[u8, 16]))
-                    acc = simd.wrapping_add(acc, simd.madd_i16(a, even))
-                    acc = simd.wrapping_add(acc, simd.madd_i16(b, rest))
+                while at < end {
+                    let c = (list.lanes(code, at) : Simd[u8, 32]) ^ flip
+                    let even = (simd.cast(c) : Simd[i16, 16]) & low
+                    let odd = (simd.cast((simd.cast(c) : Simd[u64, 4]) >> 8) : Simd[i16, 16]) & low
+                    let a: Simd[u8, 32] = list.lanes(q.split, at * 2)
+                    let b: Simd[u8, 32] = list.lanes(q.split, at * 2 + 32)
+                    acc = simd.wrapping_add(
+                        acc,
+                        simd.madd_i16((simd.cast(a) : Simd[i16, 16]), even),
+                    )
+                    acc = simd.wrapping_add(acc, simd.madd_i16((simd.cast(b) : Simd[i16, 16]), odd))
+                    at += 32
                 }
                 sum += lane_total(acc)
             },
         }
-        p = end
     }
-    sum - q.offset + score_bytes(q.metric, q.codes, code, packets * 16)
+    if count - at >= 16 {
+        sum += score_packet(q, code, at)
+        at += 16
+    }
+    sum - q.offset + score_bytes(q.metric, q.codes, code, at)
 }

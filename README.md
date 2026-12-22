@@ -70,6 +70,11 @@ instructions a row at 128 dimensions and 9,100 at 768 (`hirsel build
 --release`). About 5,400 of them are Store's step to the row, whatever its
 length.
 
+A snapshot itself is cheap; stepping it a row at a time is not. On one busy
+x86-64 core, opening one and reading a row took 9 µs. Reading 10,000 rows
+without scoring them took 380–1,170 ns a row with one row to a value, and
+13–16 ns with 32 rows to a value, at 128 and at 768 dimensions alike.
+
 Charges against the copying scan of `c1595a59` (its Vector loop over
 `store.next_entry`), by hand from MEM-24 and the MEM-30 reference count, one
 step per call and back edge (`d` is the code length; `u16_at` is 3 steps,

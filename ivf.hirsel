@@ -1,13 +1,11 @@
-// Form B of a vector index (OPTIMAL-STORE-ENDSTATE §III.3, Store 3.2): IVF
-// with RaBitQ codes, read by an integer FastScan kernel and reranked exactly
-// through fetch_many. A projector folds the source table into immutable
-// generations of cluster blocks (STORE-SPEC §1.14); a query reads the
-// generations, masks every key the tail names or a newer generation
-// mentions, and scores the tail's rows exactly from the rows themselves.
-// Vectors per FastScan block: one Simd[u8, 32] lane per vector.
-const BATCH: u64 = 32
+// Form B of a vector index (Store 3.2): IVF with RaBitQ sign planes, read by
+// an integer FastScan kernel, and the rows' codes beside them. A projector
+// folds the source table into immutable generations of cluster blocks
+// (STORE-SPEC §1.14); a query reads the generations, leaves out every key the
+// tail names or a newer generation places, and scores the rest exactly.
 
-// Candidates reranked exactly, per hit asked for.
+// Rows whose exact scores set the bar a 1-bit bound must reach, per hit asked
+// for.
 const RERANK: u64 = 10
 
 // The u16 accumulators hold (padded / 4) groups of at most 60 each.
@@ -35,55 +33,33 @@ pub type Shape {
     steps: u64
 }
 
-// A trained centroid set: `clusters` codes of `dims` elements, row-major.
-type Lineage: codec {
-    clusters: u32,
-    centroids: List[i8]
-}
-
 // The lineage a generation's codes were encoded under. None is the
 // untrained lineage: one cluster whose centroid is zero.
 type GenMeta: codec {
     lineage: Option[u32]
 }
 
-// Use the bulk byte codec for the packed planes.
-type PackedCodes = Bytes
+// Where a generation holds a key: the generation, a cluster and a slot
+// counted across the cluster's blocks, or a mask over the older generations.
+type Place: codec = At(u32, u32, u32) | Masked
 
-// Up to 32 vectors of one cluster of one generation. `signs` is the sign
-// plane interleaved for the kernel: byte p * 32 + v holds the signs of
-// dimensions 8p .. 8p + 7 of vector v. `base`, `f` and `g` are the 1-bit
-// estimator's per-vector factors.
-type Block: codec {
-    keys: List[Bytes],
-    signs: PackedCodes,
-    pop: List[u32],
-    base: List[f64],
-    f: List[f64],
-    g: List[f64]
-}
+// (generation, cluster, block)
+type PlanesKey = (u32, u32, u32)
 
-// A generation mention retains the raw code for re-encoding during merges.
-type Mention: codec = At(List[i8]) | Masked
+// (generation, cluster, block, section)
+type CodesKey = (u32, u32, u32, u32)
 
-// A FastScan block's key: (generation, cluster, block).
-type ScanKey = (u32, u32, u32)
-
-// A refinement section's key: (generation, cluster, block, section). A
-// section stores, in slot order, each of up to refinement_slots(padded)
-// vectors' factor as eight little-endian bytes followed by its padded / 2
-// bytes of 4-bit codes. The sections live in their own table, so a query
-// reads only those that hold a slot the 1-bit pass kept.
-type RefineKey = (u32, u32, u32, u32)
-
+// `fills` holds a generation's non-empty clusters in increasing order, each
+// as its number and its row count in u32 LE. A lineage is its centroids end
+// to end, and `rotated` one rotated centroid in i64 LE.
 type IvfTables: shareable + send {
-    scan: store.Table[ScanKey, Block],
-    refine: store.Table[RefineKey, PackedCodes],
-    mentions: store.Table[(u32, Bytes), Mention],
-    fill: store.Table[(u32, u32), u32],
+    planes: store.Table[PlanesKey, Bytes],
+    codes: store.Table[CodesKey, Bytes],
+    places: store.Table[(u32, Bytes), Place],
+    fills: store.Table[u32, Bytes],
     gens: store.Table[u32, GenMeta],
-    lineages: store.Table[u32, Lineage],
-    rotated: store.Table[(u32, u32), List[i64]]
+    lineages: store.Table[u32, Bytes],
+    rotated: store.Table[(u32, u32), Bytes]
 }
 
 pub opaque type Ivf[K, V]: shareable + send {
@@ -140,39 +116,39 @@ pub fn declare_ivf[K, V](
     }
     let padded = padded_dims(shape.dims)
     let decl = store.projection(mut d, name) ?=> |e| Store(e)
-    let scan: store.Table[
-        ScanKey,
-        Block,
-    ] = sub_table(mut d, name, ".scan_blocks", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
-    let refine: store.Table[
-        RefineKey,
-        PackedCodes,
-    ] = sub_table(mut d, name, ".refine", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
-    let mentions: store.Table[
+    let planes: store.Table[
+        PlanesKey,
+        Bytes,
+    ] = sub_table(mut d, name, ".planes", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
+    let codes: store.Table[
+        CodesKey,
+        Bytes,
+    ] = sub_table(mut d, name, ".codes", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
+    let places: store.Table[
         (u32, Bytes),
-        Mention,
-    ] = sub_table(mut d, name, ".mentions", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
-    let fill: store.Table[
-        (u32, u32),
+        Place,
+    ] = sub_table(mut d, name, ".places", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
+    let fills: store.Table[
         u32,
-    ] = sub_table(mut d, name, ".fill", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
+        Bytes,
+    ] = sub_table(mut d, name, ".fills", std.codec.key_u32(), std.codec.of()) ?=> |e| Store(e)
     let gens: store.Table[
         u32,
         GenMeta,
     ] = sub_table(mut d, name, ".gens", std.codec.key_u32(), std.codec.of()) ?=> |e| Store(e)
     let lineages: store.Table[
         u32,
-        Lineage,
-    ] = sub_table(mut d, name, ".lineages", std.codec.key_u32(), std.codec.of()) ?=> |e| Store(e)
+        Bytes,
+    ] = sub_table(mut d, name, ".centroids", std.codec.key_u32(), std.codec.of()) ?=> |e| Store(e)
     let rotated: store.Table[
         (u32, u32),
-        List[i64],
-    ] = sub_table(mut d, name, ".rotated", std.codec.key_of(), std.codec.of_list()) ?=> |e| Store(e)
+        Bytes,
+    ] = sub_table(mut d, name, ".rotated", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
     let tables = IvfTables(
-        scan: take scan,
-        refine: take refine,
-        mentions: take mentions,
-        fill: take fill,
+        planes: take planes,
+        codes: take codes,
+        places: take places,
+        fills: take fills,
         gens: take gens,
         lineages: take lineages,
         rotated: take rotated,
@@ -280,52 +256,63 @@ fn widened(v: List[i8], padded: u64) -> List[i64] {
 }
 
 // ---- Lineages and the encoder.
+// A trained centroid set, its centroids end to end.
 type Trained {
     id: Option[u32],
     clusters: u64,
-    centroids: List[i8]
+    centroids: Bytes
 }
 
 fn untrained(dims: u64) -> Trained {
-    let mut zero: List[i8] = list.with_capacity(dims)
-    for _ in 0u64 .. dims {
-        list.push(mut zero, 0i8)
-    }
+    let mut zero: Bytes = list.new()
+    list.fill(mut zero, dims, 0u8)
     Trained(id: None, clusters: 1, centroids: take zero)
 }
 
-fn distance2(a: List[i8], at: u64, b: List[i8], dims: u64) -> i64 {
-    let mut total = 0i64
-    for j in 0u64 .. dims {
-        let x: i64 = int.widen(a[at + j])
-        let y: i64 = int.widen(b[j])
-        total += (x - y) * (x - y)
-    }
-    total
+fn signed(b: u8) -> i64 {
+    let x: i8 = int.truncate(b)
+    int.widen(x)
 }
 
-fn nearest(t: Trained, dims: u64, raw: List[i8]) -> u64 {
+fn signed_code(code: Bytes) -> List[i8] {
+    let mut out: List[i8] = list.with_capacity(list.len(code))
+    for b in code {
+        list.push(mut out, int.truncate(b))
+    }
+    take out
+}
+
+fn push_code(mut out: Bytes, code: List[i8]) {
+    for x in code {
+        list.push(mut out, int.truncate(x))
+    }
+}
+
+fn code_at(codes: Bytes, at: u64, dims: u64) -> View[Bytes] in codes {
+    list.slice(codes, at * dims, at * dims + dims)
+}
+
+// The centroid nearest `row`, a code prepared for L2; the lowest on a tie.
+fn nearest(t: Trained, dims: u64, row: Prepared) -> u64 {
     let mut best = 0u64
-    let mut best_d = distance2(t.centroids, 0, raw, dims)
+    let mut best_s = score_prepared(row, code_at(t.centroids, 0, dims))
     for c in 1u64 .. t.clusters {
-        let here = distance2(t.centroids, c * dims, raw, dims)
-        if here < best_d {
+        let here = score_prepared(row, code_at(t.centroids, c, dims))
+        if here > best_s {
             best = c
-            best_d = here
+            best_s = here
         }
     }
     best
 }
 
 type Encoded {
-    cluster: u32,
+    cluster: u64,
     signs: Bytes,
     pop: u32,
     base: f64,
     f: f64,
-    g: f64,
-    ex: Bytes,
-    h: f64
+    g: f64
 }
 
 fn to_f64(x: i64) -> f64 {
@@ -340,37 +327,33 @@ fn floor_i64(x: f64) -> i64 {
     }
 }
 
-// The RaBitQ code of one vector under lineage `t`: its nearest centroid,
-// the sign plane of its rotated residual, and an extended 4-bit code whose
-// rescale maximizes its cosine with the residual (Extended RaBitQ).
+// The RaBitQ code of one vector, prepared for L2, under lineage `t`: its nearest centroid, the
+// sign plane of its rotated residual, and the 1-bit estimator's factors.
 fn encode(
     t: Trained,
     metric: Metric,
     dims: u64,
     padded: u64,
     rotation: List[i64],
-    raw: List[i8],
+    row: Prepared,
 ) -> Encoded {
-    let cluster = nearest(t, dims, raw)
+    let cluster = nearest(t, dims, row)
     let at = cluster * dims
     let mut residual: List[i64] = list.with_capacity(padded)
     let mut r2 = 0i64
     let mut rc = 0i64
     for j in 0u64 .. dims {
-        let c: i64 = int.widen(t.centroids[at + j])
-        let x: i64 = int.widen(raw[j])
+        let c = signed(t.centroids[at + j])
+        let x: i64 = int.widen(row.codes[j])
         r2 += (x - c) * (x - c)
         rc += (x - c) * c
         list.push(mut residual, x - c)
     }
-    while list.len(residual) < padded {
-        list.push(mut residual, 0i64)
-    }
+    list.fill(mut residual, padded - dims, 0i64)
     let o = rotate(rotation, padded, take residual)
     let mut signs: Bytes = list.with_capacity(padded / 8)
     let mut pop = 0u32
     let mut sabs = 0i64
-    let mut top = 0i64
     for p in 0u64 .. padded / 8 {
         let mut byte = 0u8
         for i in 0u64 .. 8 {
@@ -379,11 +362,7 @@ fn encode(
                 byte = byte | (1u8 << int.narrow(i))
                 pop += 1
             }
-            let a = int.abs(x)
-            sabs += a
-            if a > top {
-                top = a
-            }
+            sabs += int.abs(x)
         }
         list.push(mut signs, byte)
     }
@@ -391,84 +370,26 @@ fn encode(
         Dot => to_f64(rc),
         L2 => 0.0 - to_f64(r2),
     }
-    let mut ex: Bytes = list.with_capacity(padded / 2)
-    if r2 == 0 {
-        for _ in 0u64 .. padded / 2 {
-            list.push(mut ex, 0x88u8)
-        }
-        return Encoded(
-            cluster: int.narrow(cluster),
-            signs: take signs,
-            pop: pop,
-            base: base,
-            f: 0.0,
-            g: 0.0,
-            ex: take ex,
-            h: 0.0,
-        )
+    let mut f = 0.0f64
+    let mut g = 0.0f64
+    if r2 != 0 {
+        let n = to_f64(int.narrow(padded))
+        let r2f = to_f64(r2)
+        f = r2f / to_f64(sabs)
+        let xo = to_f64(sabs) / (n * n * float.sqrt(r2f))
+        let spread = 1.0 - xo * xo
+        g = float.sqrt(r2f)
+            * EPSILON0
+            * float.sqrt(
+                if float.lt(spread, 0.0) {
+                    0.0
+                } else {
+                    spread
+                },
+            )
+            / (xo * float.sqrt(n - 1.0))
     }
-    let n = to_f64(int.narrow(padded))
-    let r2f = to_f64(r2)
-    let f = r2f / to_f64(sabs)
-    let xo = to_f64(sabs) / (n * n * float.sqrt(r2f))
-    let spread = 1.0 - xo * xo
-    let g = float.sqrt(r2f)
-        * EPSILON0
-        * float.sqrt(
-            if float.lt(spread, 0.0) {
-                0.0
-            } else {
-                spread
-            },
-        )
-        / (xo * float.sqrt(n - 1.0))
-    // The rescale grid: the largest |coordinate| maps to 2.0 .. 8.0 code
-    // units in steps of 0.25; the first best cosine wins.
-    let mut best_codes: List[i64] = list.new()
-    let mut best_y = 0i64
-    let mut best_score = 0.0f64
-    let topf = to_f64(top)
-    for k in 0u64 .. 25 {
-        let s = (2.0 + 0.25 * to_f64(int.narrow(k))) / topf
-        let mut codes: List[i64] = list.with_capacity(padded)
-        let mut y = 0i64
-        let mut norm = 0i64
-        for j in 0u64 .. padded {
-            let mut u = floor_i64(s * to_f64(o[j])) + 8
-            if u < 0 {
-                u = 0
-            }
-            if u > 15 {
-                u = 15
-            }
-            let w = 2 * u - 15
-            y += w * o[j]
-            norm += w * w
-            list.push(mut codes, u)
-        }
-        let yf = to_f64(y)
-        let fit = yf * yf / to_f64(norm)
-        if y > 0 && (list.len(best_codes) == 0 || float.gt(fit, best_score)) {
-            best_codes = take codes
-            best_y = y
-            best_score = fit
-        }
-    }
-    for i in 0u64 .. padded / 2 {
-        let lo: u8 = int.narrow(best_codes[2 * i])
-        let hi: u8 = int.narrow(best_codes[2 * i + 1])
-        list.push(mut ex, lo | (hi << 4))
-    }
-    Encoded(
-        cluster: int.narrow(cluster),
-        signs: take signs,
-        pop: pop,
-        base: base,
-        f: f,
-        g: g,
-        ex: take ex,
-        h: r2f / to_f64(best_y),
-    )
+    Encoded(cluster: cluster, signs: take signs, pop: pop, base: base, f: f, g: g)
 }
 
 // SplitMix64 with rejection of the short residue range for a uniform draw.
@@ -487,13 +408,13 @@ fn training_sample[K, V](
     tx: store.Tx,
     v: Ivf[K, V],
     wanted: u64,
-) -> Result[List[List[i8]], store.Error] {
+) -> Result[List[Prepared], store.Error] {
     let mut state = 0u64
     for byte in string.as_bytes(v.name) {
         let wide: u64 = int.widen(byte)
         state = store.splitmix64(state ^ wide)
     }
-    let mut sample: List[List[i8]] = list.new()
+    let mut sample: List[Prepared] = list.new()
     let mut rows = store.range(tx, v.source, Unbounded, Unbounded)?
     let mut seen = 0u64
     // Algorithm R: after the reservoir fills, replace a slot only when a
@@ -501,11 +422,11 @@ fn training_sample[K, V](
     while let Some((take key, take value)) = store.next_in(tx, mut rows)? {
         seen += 1
         if seen <= wanted {
-            list.push(mut sample, ivf_code(v, key, value)?)
+            list.push(mut sample, prepare(L2, ivf_code(v, key, value)?))
         } else {
             let slot = sample_slot(mut state, seen)
             if slot < wanted {
-                sample[slot] = ivf_code(v, key, value)?
+                sample[slot] = prepare(L2, ivf_code(v, key, value)?)
             }
         }
     }
@@ -514,29 +435,25 @@ fn training_sample[K, V](
 
 // Start at the first sampled row, then take the row farthest from its
 // nearest chosen seed. Adjacent slots can hold rows from one population.
-fn seed_centroids(sample: List[List[i8]], clusters: u64, dims: u64) -> List[i8] {
-    let mut centroids: List[i8] = list.with_capacity(clusters * dims)
-    let mut distances: List[i64] = list.with_capacity(list.len(sample))
-    for _ in 0u64 .. list.len(sample) {
-        list.push(mut distances, 0i64)
-    }
+fn seed_centroids(sample: List[Prepared], clusters: u64, dims: u64) -> Bytes {
+    let mut centroids: Bytes = list.with_capacity(clusters * dims)
+    let mut scores: List[i64] = list.new()
+    list.fill(mut scores, list.len(sample), 0i64)
     let mut pick = 0u64
     for c in 0u64 .. clusters {
-        for j in 0u64 .. dims {
-            list.push(mut centroids, sample[pick][j])
-        }
+        push_code(mut centroids, sample[pick].codes)
         if c + 1 == clusters {
             break
         }
-        let mut farthest = -1i64
+        let mut farthest = 1i64
         for i in 0u64 .. list.len(sample) {
-            let here = distance2(centroids, c * dims, sample[i], dims)
-            if c == 0 || here < distances[i] {
-                distances[i] = here
+            let here = score_prepared(sample[i], code_at(centroids, c, dims))
+            if c == 0 || here > scores[i] {
+                scores[i] = here
             }
-            if distances[i] > farthest {
+            if scores[i] < farthest {
                 pick = i
-                farthest = distances[i]
+                farthest = scores[i]
             }
         }
     }
@@ -546,7 +463,7 @@ fn seed_centroids(sample: List[List[i8]], clusters: u64, dims: u64) -> List[i8] 
 // TRAIN_ROUNDS of k-means over `sample` from the centroids `t` holds. A
 // mean is rounded half away from zero, so it stays in i8; a cluster no
 // sample row is nearest keeps its centroid.
-fn lloyd(mut t: Trained, sample: List[List[i8]], dims: u64) {
+fn lloyd(mut t: Trained, sample: List[Prepared], dims: u64) {
     let clusters = t.clusters
     for _ in 0u64 .. TRAIN_ROUNDS {
         let mut sums: List[i64] = list.with_capacity(clusters * dims)
@@ -557,11 +474,11 @@ fn lloyd(mut t: Trained, sample: List[List[i8]], dims: u64) {
         for _ in 0u64 .. clusters {
             list.push(mut counts, 0i64)
         }
-        for raw in sample {
-            let c = nearest(t, dims, raw)
+        for row in sample {
+            let c = nearest(t, dims, row)
             counts[c] = counts[c] + 1
             for j in 0u64 .. dims {
-                let x: i64 = int.widen(raw[j])
+                let x: i64 = int.widen(row.codes[j])
                 sums[c * dims + j] = sums[c * dims + j] + x
             }
         }
@@ -575,14 +492,14 @@ fn lloyd(mut t: Trained, sample: List[List[i8]], dims: u64) {
                     } else {
                         0 - (0 - 2 * s + n) / (2 * n)
                     }
-                    t.centroids[c * dims + j] = int.narrow(mean)
+                    t.centroids[c * dims + j] = int.truncate(mean)
                 }
             }
         }
     }
 }
 
-fn train[K, V](tx: store.Tx, v: Ivf[K, V]) -> Result[Option[Lineage], store.Error] {
+fn train[K, V](tx: store.Tx, v: Ivf[K, V]) -> Result[Option[Bytes], store.Error] {
     let clusters: u64 = int.widen(v.clusters)
     let sample = training_sample(tx, v, TRAIN_ROWS * clusters)?
     if list.len(sample) < 4 * clusters {
@@ -592,7 +509,7 @@ fn train[K, V](tx: store.Tx, v: Ivf[K, V]) -> Result[Option[Lineage], store.Erro
     let mut t = Trained(id: None, clusters: clusters, centroids: take centroids)
     lloyd(mut t, sample, v.dims)
     let Trained(centroids: take trained, ..) = take t
-    Ok(Some(Lineage(clusters: v.clusters, centroids: take trained)))
+    Ok(Some(take trained))
 }
 
 fn ivf_code[K, V](v: Ivf[K, V], key: K, value: V) -> Result[List[i8], store.Error] {
@@ -610,14 +527,14 @@ fn lineage_of[K, V](tx: store.Tx, v: Ivf[K, V], id: Option[u32]) -> Result[Train
     let Some(at) = id else {
         return Ok(untrained(v.dims))
     }
-    let Some(found) = store.fetch(tx, v.tables.lineages, at)? else {
+    let Some(take found) = store.fetch(tx, v.tables.lineages, at)? else {
         return Error(MigrationFault)
     }
-    Ok(Trained(
-        id: Some(at),
-        clusters: int.widen(found.clusters),
-        centroids: clone(found.centroids),
-    ))
+    let clusters = list.len(found) / v.dims
+    if clusters == 0 || list.len(found) != clusters * v.dims {
+        return Error(MigrationFault)
+    }
+    Ok(Trained(id: Some(at), clusters: clusters, centroids: take found))
 }
 
 // The lineage generation `generation` encodes under, chosen at its first
@@ -658,15 +575,15 @@ fn put_lineage[K, V](
     mut tx: store.Tx,
     v: Ivf[K, V],
     id: u32,
-    take trained: Lineage,
+    take trained: Bytes,
 ) -> Result[(), store.Error] {
     let rotation = rotation_signs(v.padded)
-    for c in 0u64 .. int.widen(trained.clusters) {
-        let mut centroid: List[i8] = list.with_capacity(v.dims)
-        for j in 0u64 .. v.dims {
-            list.push(mut centroid, trained.centroids[c * v.dims + j])
+    for c in 0u64 .. list.len(trained) / v.dims {
+        let centroid = signed_code(code_at(trained, c, v.dims))
+        let mut turned: Bytes = list.with_capacity(v.padded * 8)
+        for x in rotate(rotation, v.padded, widened(centroid, v.padded)) {
+            list.put_word_le(mut turned, (int.truncate(x) : u64))
         }
-        let turned = rotate(rotation, v.padded, widened(centroid, v.padded))
         store.put(mut tx, v.tables.rotated, (id, int.narrow(c)), take turned)?
     }
     store.put(mut tx, v.tables.lineages, id, take trained)
@@ -678,86 +595,192 @@ fn key_bytes[K, V](v: Ivf[K, V], key: K) -> Bytes {
     take out
 }
 
-// Limit a refinement row to 2048 code bytes and 256 factor bytes so it
-// fits even at Store's minimum configured value ceiling.
-fn refinement_slots(padded: u64) -> u64 {
-    order.min(BATCH, 4096 / padded)
+// A generation's fills as its row stores them, one count for each of
+// `clusters` clusters.
+fn fills_of[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    generation: u32,
+    clusters: u64,
+) -> Result[List[u32], store.Error] {
+    let mut out: List[u32] = list.new()
+    list.fill(mut out, clusters, 0u32)
+    let Some(raw) = store.fetch(tx, v.tables.fills, generation)? else {
+        return Ok(take out)
+    }
+    if list.len(raw) % 8 != 0 {
+        return Error(MigrationFault)
+    }
+    for i in 0u64 .. list.len(raw) / 8 {
+        let cluster: u32 = list.word_le(raw, i * 8)
+        let at: u64 = int.widen(cluster)
+        if at >= clusters {
+            return Error(MigrationFault)
+        }
+        out[at] = list.word_le(raw, i * 8 + 4)
+    }
+    Ok(take out)
 }
 
-// Appends one encoded vector to its cluster's last block of `generation`
-// and records the key's mention.
+// The slots block `blk` of a cluster of `filled` rows holds.
+fn block_count(filled: u32, blk: u32) -> u64 {
+    let rows: u64 = int.widen(filled)
+    let before: u64 = int.widen(blk)
+    order.min(rows - before * BATCH, BATCH)
+}
+
+// The last block of a cluster while a page fills it, and the codes of its
+// last section.
+type Open {
+    cluster: u32,
+    block: Block,
+    codes: Bytes
+}
+
+// One page's appends to a generation: each block and section the page
+// touches is read at most once and written once.
+type Writer {
+    generation: u32,
+    filled: List[u32],
+    // For each cluster, one more than its position in `open`, or 0.
+    opened: List[u32],
+    open: List[Open]
+}
+
+fn writer_of[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    generation: u32,
+    clusters: u64,
+) -> Result[Writer, store.Error] {
+    let mut opened: List[u32] = list.new()
+    list.fill(mut opened, clusters, 0u32)
+    Ok(Writer(
+        generation: generation,
+        filled: fills_of(tx, v, generation, clusters)?,
+        opened: take opened,
+        open: list.new(),
+    ))
+}
+
+fn open_block[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    generation: u32,
+    cluster: u32,
+    filled: u32,
+) -> Result[Open, store.Error] {
+    let held: u64 = int.widen(filled % 32)
+    let blk = filled / 32
+    if held == 0 {
+        return Ok(Open(cluster: cluster, block: empty_block(v.padded), codes: list.new()))
+    }
+    let Some(raw) = store.fetch(tx, v.tables.planes, (generation, cluster, blk))? else {
+        return Error(MigrationFault)
+    }
+    if !whole_planes(raw, v.padded, held) {
+        return Error(MigrationFault)
+    }
+    let mut codes: Bytes = list.new()
+    let slots = section_slots(v.dims)
+    if held % slots != 0 {
+        let section: u32 = int.narrow(held / slots)
+        let Some(
+            take found,
+        ) = store.fetch(tx, v.tables.codes, (generation, cluster, blk, section))? else {
+            return Error(MigrationFault)
+        }
+        if list.len(found) != held % slots * v.dims {
+            return Error(MigrationFault)
+        }
+        codes = take found
+    }
+    Ok(Open(cluster: cluster, block: block_of(raw, v.padded, held), codes: take codes))
+}
+
 fn append[K, V](
     mut tx: store.Tx,
     v: Ivf[K, V],
-    generation: u32,
+    mut w: Writer,
     take key: Bytes,
-    take raw: List[i8],
+    row: List[i8],
     take encoded: Encoded,
 ) -> Result[(), store.Error] {
-    let Encoded(
-        cluster: cluster,
-        signs: take signs,
-        pop: pop,
-        base: base,
-        f: f,
-        g: g,
-        ex: take ex,
-        h: h,
-    ) = take encoded
-    let filled = match store.fetch(tx, v.tables.fill, (generation, cluster))? {
-        Some(n) => n,
-        None => 0u32,
+    let at = encoded.cluster
+    let cluster: u32 = int.narrow(at)
+    let filled = w.filled[at]
+    if w.opened[at] == 0 {
+        list.push(mut w.open, open_block(tx, v, w.generation, cluster, filled)?)
+        w.opened[at] = int.narrow(list.len(w.open))
     }
+    let position: u64 = int.widen(w.opened[at] - 1)
     let blk = filled / 32
-    let slot = filled % 32
-    let pairs = v.padded / 8
-    let block_key = (generation, cluster, blk)
-    let mut block = match store.fetch(tx, v.tables.scan, block_key)? {
-        Some(take found) => take found,
-        None => {
-            let mut plane: Bytes = list.with_capacity(pairs * BATCH)
-            for _ in 0u64 .. pairs * BATCH {
-                list.push(mut plane, 0u8)
-            }
-            Block(
-                keys: list.new(),
-                signs: take plane,
-                pop: list.new(),
-                base: list.new(),
-                f: list.new(),
-                g: list.new(),
-            )
-        },
+    let slot: u64 = int.widen(filled % 32)
+    for p in 0u64 .. v.padded / 8 {
+        w.open[position].block.signs[p * BATCH + slot] = encoded.signs[p]
     }
-    let at: u64 = int.widen(slot)
-    for p in 0u64 .. pairs {
-        block.signs[p * BATCH + at] = signs[p]
+    list.push(mut w.open[position].block.keys, clone(key))
+    list.push(mut w.open[position].block.pop, encoded.pop)
+    list.push(mut w.open[position].block.base, encoded.base)
+    list.push(mut w.open[position].block.f, encoded.f)
+    list.push(mut w.open[position].block.g, encoded.g)
+    push_code(mut w.open[position].codes, row)
+    store.put(mut tx, v.tables.places, (w.generation, take key), At(w.generation, cluster, filled))?
+    w.filled[at] = filled + 1
+    let slots = section_slots(v.dims)
+    if (slot + 1) % slots == 0 || slot + 1 == BATCH {
+        let codes = replace(mut w.open[position].codes, list.new())
+        let section: u32 = int.narrow(slot / slots)
+        store.put(mut tx, v.tables.codes, (w.generation, cluster, blk, section), take codes)?
     }
-    list.push(mut block.keys, clone(key))
-    list.push(mut block.pop, pop)
-    list.push(mut block.base, base)
-    list.push(mut block.f, f)
-    list.push(mut block.g, g)
-    store.put(mut tx, v.tables.scan, block_key, take block)?
-    let part: u32 = int.narrow(at / refinement_slots(v.padded))
-    let refine_key = (generation, cluster, blk, part)
-    let mut refinement = match store.fetch(tx, v.tables.refine, refine_key)? {
-        Some(take found) => take found,
-        None => list.new(),
+    if slot + 1 == BATCH {
+        let block = replace(mut w.open[position].block, empty_block(v.padded))
+        store.put(mut tx, v.tables.planes, (w.generation, cluster, blk), planes_of(block))?
     }
-    list.put_word_le(mut refinement, float.to_bits64(h))
-    list.append(mut refinement, ex)
-    store.put(mut tx, v.tables.refine, refine_key, take refinement)?
-    store.put(mut tx, v.tables.fill, (generation, cluster), filled + 1)?
-    store.put(mut tx, v.tables.mentions, (generation, key), At(take raw))
+    Ok(())
+}
+
+fn finish[K, V](mut tx: store.Tx, v: Ivf[K, V], take w: Writer) -> Result[(), store.Error] {
+    if list.len(w.open) == 0 {
+        return Ok(())
+    }
+    for o in w.open {
+        let filled = w.filled[int.widen(o.cluster)]
+        let blk = filled / 32
+        if list.len(o.codes) != 0 {
+            let section: u32 = int.narrow(int.widen(filled % 32) / section_slots(v.dims))
+            store.put(
+                mut tx,
+                v.tables.codes,
+                (w.generation, o.cluster, blk, section),
+                clone(o.codes),
+            )?
+        }
+        if filled % 32 != 0 {
+            store.put(
+                mut tx,
+                v.tables.planes,
+                (w.generation, o.cluster, blk),
+                planes_of(o.block),
+            )?
+        }
+    }
+    let mut raw: Bytes = list.new()
+    for c in 0u64 .. list.len(w.filled) {
+        if w.filled[c] != 0 {
+            list.put_word_le(mut raw, (int.narrow(c) : u32))
+            list.put_word_le(mut raw, w.filled[c])
+        }
+    }
+    store.put(mut tx, v.tables.fills, w.generation, take raw)
 }
 
 // The fold's apply: each put of the page encodes its row into the
-// generation; a delete is a mask. A key a generation already mentions is
+// generation; a delete is a mask. A key a generation already places is
 // left as it is, so a rerun changes nothing. Each change's postings count
 // toward the page's postings limit (TEND-3): one code for a present row,
-// none for a mask or a key the generation already mentions. The page reads
-// the generation's lineage once, at its first present row.
+// none for a mask or a key the generation already places. The page reads
+// the generation's lineage and fills once, at its first present row.
 fn ivf_apply[K, V](
     mut tx: store.Tx,
     v: Ivf[K, V],
@@ -765,28 +788,36 @@ fn ivf_apply[K, V](
 ) -> Result[(), store.Error] {
     let rotation = rotation_signs(v.padded)
     let mut lineage: Option[Trained] = None
+    let mut writer: Option[Writer] = None
     let mut written = 0u64
     while let Some(delta) = store.next_change(mut page, written)? {
         let key = key_bytes(v, delta.key)
-        if let Some(_) = store.fetch(tx, v.tables.mentions, (delta.generation, clone(key)))? {
+        if store.contains(tx, v.tables.places, (delta.generation, clone(key)))? {
             continue
         }
         let Some(value) = view delta.value else {
-            store.put(mut tx, v.tables.mentions, (delta.generation, take key), Masked)?
+            store.put(mut tx, v.tables.places, (delta.generation, take key), Masked)?
             continue
         }
         let raw = ivf_code(v, delta.key, value)?
         if let None = lineage {
-            lineage = Some(generation_lineage(mut tx, v, delta.generation)?)
+            let t = generation_lineage(mut tx, v, delta.generation)?
+            writer = Some(writer_of(tx, v, delta.generation, t.clusters)?)
+            lineage = Some(take t)
         }
         let Some(t) = view lineage else {
             return Error(MigrationFault)
         }
-        let e = encode(t, v.metric, v.dims, v.padded, rotation, raw)
-        append(mut tx, v, delta.generation, take key, take raw, take e)?
+        let e = encode(t, v.metric, v.dims, v.padded, rotation, prepare(L2, raw))
+        if let Some(mut w) = writer {
+            append(mut tx, v, mut w, take key, raw, take e)?
+        }
         written += 1
     }
-    Ok(())
+    let Some(take w) = take writer else {
+        return Ok(())
+    }
+    finish(mut tx, v, take w)
 }
 
 // ---- Re-clustering at merge. A merge from the oldest generation folds
@@ -801,81 +832,105 @@ const MAX_SPLIT: u64 = 4
 // A cluster of a lineage being derived: its centroid and the positions of
 // the sample rows that belong to it.
 type Part {
-    centroid: List[i8],
+    centroid: Prepared,
     members: List[u64]
 }
 
 // A stride sample of the rows the inputs hold: with N rows in the inputs'
 // non-empty clusters laid end to end (oldest input first, then cluster,
 // then slot), the slots floor(i * N / S) for i below S, with S the lesser
-// of N and TRAIN_ROWS * clusters. It reads the inputs' fill rows, one block
-// per sampled block and one mention per sampled slot. Returns the sample's
-// raw codes and N.
+// of N and TRAIN_ROWS * clusters. It reads the inputs' fills and each
+// sampled section once. Returns the sample and N.
 fn merge_sample[K, V](
     tx: store.Tx,
     v: Ivf[K, V],
     inputs: List[u32],
-) -> Result[(List[List[i8]], u64), store.Error] {
-    let mut runs: List[(u32, u32, u64)] = list.new()
+) -> Result[(List[Prepared], u64), store.Error] {
+    let mut runs: List[(u32, u32, u32)] = list.new()
     let mut total = 0u64
     for g in inputs {
-        let mut cursor = store.range(
-            tx,
-            v.tables.fill,
-            Included((g, 0u32)),
-            Excluded((g + 1, 0u32)),
-        )?
-        while let Some((key, filled)) = store.next_in(tx, mut cursor)? {
-            if filled != 0 {
-                let n: u64 = int.widen(filled)
-                list.push(mut runs, (g, key.1, n))
-                total += n
-            }
+        let Some(raw) = store.fetch(tx, v.tables.fills, g)? else {
+            continue
+        }
+        if list.len(raw) % 8 != 0 {
+            return Error(MigrationFault)
+        }
+        for i in 0u64 .. list.len(raw) / 8 {
+            let filled: u32 = list.word_le(raw, i * 8 + 4)
+            list.push(mut runs, (g, list.word_le(raw, i * 8), filled))
+            total += int.widen(filled)
         }
     }
     let clusters: u64 = int.widen(v.clusters)
     let wanted = order.min(total, TRAIN_ROWS * clusters)
-    let mut sample: List[List[i8]] = list.with_capacity(wanted)
     let mut run = 0u64
     let mut before = 0u64
-    let mut cached: Option[ScanKey] = None
-    let mut keys: List[Bytes] = list.new()
+    let mut spots: List[Spot] = list.with_capacity(wanted)
     for i in 0u64 .. wanted {
         let at = i * total / wanted
-        while at >= before + runs[run].2 {
-            before += runs[run].2
+        while at >= before + int.widen(runs[run].2) {
+            before += int.widen(runs[run].2)
             run += 1
         }
-        let g = runs[run].0
-        let slot = at - before
-        let block_key: ScanKey = (g, runs[run].1, int.narrow(slot / BATCH))
-        if cached != Some(block_key) {
-            let Some(take block) = store.fetch(tx, v.tables.scan, block_key)? else {
-                return Error(MigrationFault)
-            }
-            let Block(keys: take held, ..) = take block
-            keys = take held
-            cached = Some(block_key)
-        }
-        let Some(
-            take mention,
-        ) = store.fetch(tx, v.tables.mentions, (g, clone(keys[slot % BATCH])))? else {
-            return Error(MigrationFault)
-        }
-        let At(take raw) = take mention else {
-            return Error(MigrationFault)
-        }
-        list.push(mut sample, take raw)
+        list.push(
+            mut spots,
+            Spot(generation: runs[run].0, cluster: runs[run].1, slot: int.narrow(at - before)),
+        )
+    }
+    let mut sample: List[Prepared] = list.with_capacity(wanted)
+    for code in codes_of(tx, v, spots)? {
+        list.push(mut sample, prepare(L2, code))
     }
     Ok((take sample, total))
 }
 
-fn centroid_at(t: Trained, c: u64, dims: u64) -> List[i8] {
-    let mut out: List[i8] = list.with_capacity(dims)
-    for j in 0u64 .. dims {
-        list.push(mut out, t.centroids[c * dims + j])
+// The slot of a cluster of a generation, counted across its blocks.
+type Spot {
+    generation: u32,
+    cluster: u32,
+    slot: u32
+}
+
+fn section_of(spot: Spot, slots: u64) -> CodesKey {
+    let within: u64 = int.widen(spot.slot % 32)
+    (spot.generation, spot.cluster, spot.slot / 32, int.narrow(within / slots))
+}
+
+// The codes `spots` hold, in order, each section read once.
+fn codes_of[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    spots: List[Spot],
+) -> Result[List[List[i8]], store.Error] {
+    let slots = section_slots(v.dims)
+    let mut keys: List[CodesKey] = list.with_capacity(list.len(spots))
+    for spot in spots {
+        list.push(mut keys, section_of(spot, slots))
     }
-    take out
+    list.sort_ordered(mut keys)
+    std.list.dedup(mut keys)
+    let sections = store.fetch_many(tx, v.tables.codes, keys)?
+    let mut out: List[List[i8]] = list.with_capacity(list.len(spots))
+    for spot in spots {
+        let wanted = section_of(spot, slots)
+        let Ok(at) = std.list.binary_search_by(
+            keys,
+            fn(x) -> Order {
+                order.compare(x, wanted)
+            },
+        ) else {
+            return Error(MigrationFault)
+        }
+        let Some(section) = view sections[at] else {
+            return Error(MigrationFault)
+        }
+        let within = int.widen(spot.slot % 32) % slots
+        if list.len(section) < (within + 1) * v.dims {
+            return Error(MigrationFault)
+        }
+        list.push(mut out, signed_code(code_at(section, within, v.dims)))
+    }
+    Ok(take out)
 }
 
 // The lineage `base` becomes for the merge of `inputs`, or None when no
@@ -894,7 +949,7 @@ fn derive_lineage[K, V](
     v: Ivf[K, V],
     inputs: List[u32],
     base: Trained,
-) -> Result[Option[Lineage], store.Error] {
+) -> Result[Option[Bytes], store.Error] {
     let (take sample, total) = merge_sample(tx, v, inputs)?
     let s = list.len(sample)
     if s == 0 {
@@ -904,7 +959,8 @@ fn derive_lineage[K, V](
     let clusters: u64 = int.widen(v.clusters)
     let mut parts: List[Part] = list.with_capacity(base.clusters)
     for c in 0u64 .. base.clusters {
-        list.push(mut parts, Part(centroid: centroid_at(base, c, dims), members: list.new()))
+        let centroid = signed_code(code_at(base.centroids, c, dims))
+        list.push(mut parts, Part(centroid: prepare(L2, centroid), members: list.new()))
     }
     for i in 0u64 .. s {
         let c = nearest(base, dims, sample[i])
@@ -926,13 +982,15 @@ fn derive_lineage[K, V](
         } else {
             0u64
         }
-        let mut into_d = distance2(parts[into].centroid, 0, parts[small].centroid, dims)
+        let mut lost: Bytes = list.with_capacity(dims)
+        push_code(mut lost, parts[small].centroid.codes)
+        let mut into_s = score_prepared(parts[into].centroid, lost)
         for p in 0u64 .. list.len(parts) {
             if p != small {
-                let d = distance2(parts[p].centroid, 0, parts[small].centroid, dims)
-                if d < into_d {
+                let here = score_prepared(parts[p].centroid, lost)
+                if here > into_s {
                     into = p
-                    into_d = d
+                    into_s = here
                 }
             }
         }
@@ -952,7 +1010,7 @@ fn derive_lineage[K, V](
             p += 1
             continue
         }
-        let mut rows: List[List[i8]] = list.with_capacity(n)
+        let mut rows: List[Prepared] = list.with_capacity(n)
         for m in parts[p].members {
             list.push(mut rows, clone(sample[m]))
         }
@@ -972,18 +1030,20 @@ fn derive_lineage[K, V](
             p += 1
             continue
         }
-        parts[p] = Part(centroid: centroid_at(two, 0, dims), members: take left)
-        list.push(mut parts, Part(centroid: centroid_at(two, 1, dims), members: take right))
+        let low = prepare(L2, signed_code(code_at(two.centroids, 0, dims)))
+        let high = prepare(L2, signed_code(code_at(two.centroids, 1, dims)))
+        parts[p] = Part(centroid: take low, members: take left)
+        list.push(mut parts, Part(centroid: take high, members: take right))
         changed = true
     }
     if !changed {
         return Ok(None)
     }
-    let mut centroids: List[i8] = list.with_capacity(list.len(parts) * dims)
+    let mut centroids: Bytes = list.with_capacity(list.len(parts) * dims)
     for part in parts {
-        list.append(mut centroids, part.centroid)
+        push_code(mut centroids, part.centroid.codes)
     }
-    Ok(Some(Lineage(clusters: int.narrow(list.len(parts)), centroids: take centroids)))
+    Ok(Some(take centroids))
 }
 
 // The lineage a merge's output encodes under, chosen at its first page and
@@ -1034,60 +1094,70 @@ fn ivf_merge[K, V](
         None => Unbounded,
     }
     let t = merge_lineage(mut tx, v, merge)?
-    let rotation = rotation_signs(v.padded)
+    let found: Log[(Bytes, Spot)] = log.new()
     let last = store.merge_generations(
         mut tx,
-        v.tables.mentions,
+        v.tables.places,
         merge.inputs,
         start,
         limits,
         scoped fn(
             mut out: store.Tx,
             key: Bytes,
-            take mention: Mention,
+            take place: Place,
         ) -> Result[u64, store.Error] {
-            if let Some(_) = store.fetch(out, v.tables.mentions, (merge.into, clone(key)))? {
+            if store.contains(out, v.tables.places, (merge.into, clone(key)))? {
                 return Ok(0)
             }
-            match take mention {
-                At(take raw) => {
-                    let e = encode(t, v.metric, v.dims, v.padded, rotation, raw)
-                    append(mut out, v, merge.into, clone(key), take raw, take e)?
+            match place {
+                At(generation, cluster, slot) => {
+                    let spot = Spot(generation: generation, cluster: cluster, slot: slot)
+                    log.append(found, (clone(key), spot))
                     Ok(1)
                 },
                 Masked => {
                     if merge.masks {
-                        store.put(mut out, v.tables.mentions, (merge.into, clone(key)), Masked)?
+                        store.put(mut out, v.tables.places, (merge.into, clone(key)), Masked)?
                     }
                     Ok(0)
                 },
             }
         },
     )?
+    let mut keys: List[Bytes] = list.new()
+    let mut spots: List[Spot] = list.new()
+    for (key, spot) in log.finish(take found) {
+        list.push(mut keys, clone(key))
+        list.push(mut spots, spot)
+    }
+    if list.len(keys) != 0 {
+        let rotation = rotation_signs(v.padded)
+        let mut w = writer_of(tx, v, merge.into, t.clusters)?
+        let codes = codes_of(tx, v, spots)?
+        for i in 0u64 .. list.len(keys) {
+            let e = encode(t, v.metric, v.dims, v.padded, rotation, prepare(L2, codes[i]))
+            append(mut tx, v, mut w, clone(keys[i]), codes[i], take e)?
+        }
+        finish(mut tx, v, take w)?
+    }
     match last {
         Some(key) => Ok(Some(successor(key))),
         None => Ok(None),
     }
 }
 
-// The fold's drop: up to `limits.rows` rows of a retired generation, its
-// mentions first; then its blocks, fill counts and record, and the lineage
-// it encodes under (trained or inherited) once no other generation does.
-fn ivf_drop[K, V](
+// Deletes up to `budget` rows of `t` from `lo` up to `hi`, and lowers
+// `budget` by them.
+fn drop_rows[K, V](
     mut tx: store.Tx,
-    v: Ivf[K, V],
-    generation: u32,
-    limits: store.Limits,
-) -> Result[bool, store.Error] {
-    let mut budget = limits.rows
-    let mut keys: List[(u32, Bytes)] = list.new()
+    t: store.Table[K, V],
+    take lo: K,
+    take hi: K,
+    mut budget: u64,
+) -> Result[(), store.Error] {
+    let mut keys: List[K] = list.new()
     {
-        let mut cursor = store.range(
-            tx,
-            v.tables.mentions,
-            Included((generation, list.new())),
-            Excluded((generation + 1, list.new())),
-        )?
+        let mut cursor = store.range(tx, t, Included(take lo), Excluded(take hi))?
         while list.len(keys) < budget {
             let Some((take key, _)) = store.next_in(tx, mut cursor)? else {
                 break
@@ -1095,83 +1165,35 @@ fn ivf_drop[K, V](
             list.push(mut keys, take key)
         }
     }
-    for key in keys {
-        let _ = store.delete(mut tx, v.tables.mentions, clone(key))?
-    }
     budget -= list.len(keys)
+    for key in keys {
+        let _ = store.delete(mut tx, t, key)?
+    }
+    Ok(())
+}
+
+// The fold's drop: up to `limits.rows` rows of a retired generation, its
+// places first; then its codes, planes, fills and record, and the lineage
+// it encodes under (trained or inherited) once no other generation does.
+fn ivf_drop[K, V](
+    mut tx: store.Tx,
+    v: Ivf[K, V],
+    generation: u32,
+    limits: store.Limits,
+) -> Result[bool, store.Error] {
+    let g = generation
+    let mut budget = limits.rows
+    drop_rows(mut tx, v.tables.places, (g, list.new()), (g + 1, list.new()), mut budget)?
+    drop_rows(mut tx, v.tables.codes, (g, 0, 0, 0), (g + 1, 0, 0, 0), mut budget)?
+    drop_rows(mut tx, v.tables.planes, (g, 0, 0), (g + 1, 0, 0), mut budget)?
     if budget == 0 {
         return Ok(true)
     }
-    let mut sections: List[RefineKey] = list.new()
-    {
-        let mut cursor = store.range(
-            tx,
-            v.tables.refine,
-            Included((generation, 0u32, 0u32, 0u32)),
-            Excluded((generation + 1, 0u32, 0u32, 0u32)),
-        )?
-        while list.len(sections) < budget {
-            let Some((key, _)) = store.next_in(tx, mut cursor)? else {
-                break
-            }
-            list.push(mut sections, key)
-        }
-    }
-    for key in sections {
-        let _ = store.delete(mut tx, v.tables.refine, key)?
-    }
-    budget -= list.len(sections)
-    if budget == 0 {
-        return Ok(true)
-    }
-    let mut blocks: List[ScanKey] = list.new()
-    {
-        let mut cursor = store.range(
-            tx,
-            v.tables.scan,
-            Included((generation, 0u32, 0u32)),
-            Excluded((generation + 1, 0u32, 0u32)),
-        )?
-        while list.len(blocks) < budget {
-            let Some((key, _)) = store.next_in(tx, mut cursor)? else {
-                break
-            }
-            list.push(mut blocks, key)
-        }
-    }
-    for key in blocks {
-        let _ = store.delete(mut tx, v.tables.scan, key)?
-    }
-    budget -= list.len(blocks)
-    if budget == 0 {
-        return Ok(true)
-    }
-    let mut fills: List[(u32, u32)] = list.new()
-    {
-        let mut cursor = store.range(
-            tx,
-            v.tables.fill,
-            Included((generation, 0u32)),
-            Excluded((generation + 1, 0u32)),
-        )?
-        while list.len(fills) < budget {
-            let Some((key, _)) = store.next_in(tx, mut cursor)? else {
-                break
-            }
-            list.push(mut fills, key)
-        }
-    }
-    for key in fills {
-        let _ = store.delete(mut tx, v.tables.fill, key)?
-    }
-    budget -= list.len(fills)
-    if budget == 0 {
-        return Ok(true)
-    }
-    let Some(meta) = store.fetch(tx, v.tables.gens, generation)? else {
+    let _ = store.delete(mut tx, v.tables.fills, g)?
+    let Some(meta) = store.fetch(tx, v.tables.gens, g)? else {
         return Ok(false)
     }
-    let _ = store.delete(mut tx, v.tables.gens, generation)?
+    let _ = store.delete(mut tx, v.tables.gens, g)?
     let Some(lineage) = meta.lineage else {
         return Ok(false)
     }
@@ -1180,7 +1202,7 @@ fn ivf_drop[K, V](
     }
     if let Some(trained) = store.fetch(tx, v.tables.lineages, lineage)? {
         let _ = store.delete(mut tx, v.tables.lineages, lineage)?
-        for c in 0u64 .. int.widen(trained.clusters) {
+        for c in 0u64 .. list.len(trained) / v.dims {
             let _ = store.delete(mut tx, v.tables.rotated, (lineage, int.narrow(c)))?
         }
     }

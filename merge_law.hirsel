@@ -8,11 +8,10 @@ pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), 
         None,
         store.copy_env(v),
         fn(mut tx, env) -> Result[(), store.Error] {
-            let mut raw: List[i8] = list.new()
-            list.push(mut raw, 12i8)
-            store.put(mut tx, env.tables.mentions, (1u32, b"a"), Masked)?
-            store.put(mut tx, env.tables.mentions, (1u32, b"a\x00"), Masked)?
-            store.put(mut tx, env.tables.mentions, (2u32, b"a\x00"), At(take raw))?
+            store.put(mut tx, env.tables.places, (1u32, b"a"), Masked)?
+            store.put(mut tx, env.tables.places, (1u32, b"a\x00"), Masked)?
+            store.put(mut tx, env.tables.places, (2u32, b"a\x00"), At(2, 0, 0))?
+            store.put(mut tx, env.tables.codes, (2u32, 0u32, 0u32, 0u32), b"\x0c")?
             store.put(mut tx, env.tables.gens, 3u32, GenMeta(lineage: None))
         },
     )? else {
@@ -39,7 +38,7 @@ pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), 
                 if ivf_merge(mut tx, env, page, limits)? != Some(b"a\x00\x00") {
                     fail("IVF merge skipped the saved successor")
                 }
-                if store.fetch(tx, env.tables.fill, (3u32, 0u32))? != Some(1u32) {
+                if fills_of(tx, env, 3, 1)? != [1u32] {
                     fail("IVF merge lost or duplicated the output vector")
                 }
                 Ok(())
@@ -47,14 +46,14 @@ pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), 
         )? else {
             fail("IVF merge did not commit")
         }
-        let (_, id) = store.table_identity(v.tables.mentions)
+        let (_, id) = store.table_identity(v.tables.places)
         for event in done.reads {
             if let Point(key) = event {
                 let table_id: u32 = list.word_be(key, 0)
                 if table_id == id {
                     let generation: u32 = list.word_be(key, 4)
                     if generation < 3 {
-                        fail("IVF merge probed an input mention after reading its range")
+                        fail("IVF merge probed an input place after reading its range")
                     }
                 }
             }
@@ -77,13 +76,11 @@ pub fn ivf_fill_bound[K, V](db: store.Db, v: Ivf[K, V]) -> Result[(u64, u64), st
             let mut most = 0u64
             let mut rows = 0u64
             for held in row.generations {
-                let mut cursor = store.range(
-                    tx,
-                    env.tables.fill,
-                    Included((held.id, 0u32)),
-                    Excluded((held.id + 1, 0u32)),
-                )?
-                while let Some((_, filled)) = store.next_in(tx, mut cursor)? {
+                let Some(raw) = store.fetch(tx, env.tables.fills, held.id)? else {
+                    continue
+                }
+                for i in 0u64 .. list.len(raw) / 8 {
+                    let filled: u32 = list.word_le(raw, i * 8 + 4)
                     let n: u64 = int.widen(filled)
                     most = order.max(most, n)
                     rows += n
@@ -115,7 +112,7 @@ pub fn ivf_lineage_audit[K, V](
             let mut stored: List[(u32, u64)] = list.new()
             let mut lineages = store.range(tx, env.tables.lineages, Unbounded, Unbounded)?
             while let Some((id, trained)) = store.next_in(tx, mut lineages)? {
-                list.push(mut stored, (id, int.widen(trained.clusters)))
+                list.push(mut stored, (id, list.len(trained) / env.dims))
             }
             let mut turned: List[(u32, u64)] = list.new()
             let mut rotated = store.range(tx, env.tables.rotated, Unbounded, Unbounded)?

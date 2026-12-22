@@ -1,70 +1,46 @@
 //! Exact and IVF-RaBitQ approximate nearest-neighbor vector search over Store tables.
 
 // Form B's query (ivf.hirsel declares the index and folds it).
-// ---- The query.
 type Cand {
     key: Bytes,
     score: i64
 }
 
-type Est {
-    key: Bytes,
-    est: f64
+// Whether a row of `score` and `key` ranks before `c`: score descending,
+// then key bytes ascending.
+fn ranks_before(score: i64, key: Bytes, c: Cand) -> bool {
+    score > c.score || score == c.score && list.compare_bytes(key, c.key) == Less
 }
 
-// A slot the 1-bit pass kept: its key, its refinement section's position in
-// the cluster's fetch, its record's offset in that section, its 1-bit upper
-// bound and its estimator base.
-type Kept {
-    key: Bytes,
-    section: u64,
-    at: u64,
-    upper: f64,
-    base: f64
+// Whether a row of `score` and `key` belongs among the `r` best of `top`.
+fn enters(top: List[Cand], r: u64, score: i64, key: Bytes) -> bool {
+    list.len(top) < r || ranks_before(score, key, top[r - 1])
 }
 
-fn cand_order(a: Cand, b: Cand) -> Order {
-    if a.score > b.score {
-        return Less
-    }
-    if a.score < b.score {
-        return Greater
-    }
-    list.compare_bytes(a.key, b.key)
-}
-
-fn est_before(a: Est, b: Est) -> bool {
-    if float.gt(a.est, b.est) {
-        return true
-    }
-    float.eq(a.est, b.est) && list.compare_bytes(a.key, b.key) == Less
-}
-
-// Keeps the `r` best estimates, best first: estimate descending, then key
-// bytes ascending.
-fn admit(mut best: List[Est], r: u64, take e: Est) {
-    let mut at = list.len(best)
-    while at > 0 && est_before(e, best[at - 1]) {
-        at -= 1
-    }
-    if at == r {
+// Keeps the `r` best rows, best first.
+fn admit(mut top: List[Cand], r: u64, take c: Cand) {
+    if !enters(top, r, c.score, c.key) {
         return
     }
-    std.list.insert(mut best, at, take e)
-    if list.len(best) > r {
-        list.truncate(mut best, r)
+    let mut lo = 0u64
+    let mut hi = list.len(top)
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ranks_before(c.score, c.key, top[mid]) {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    std.list.insert(mut top, lo, take c)
+    if list.len(top) > r {
+        list.truncate(mut top, r)
     }
 }
 
-fn hits_of[K, V](v: Ivf[K, V], mut cands: List[Cand], k: u64) -> Result[List[Hit[K]], Error] {
-    std.list.sort(
-        mut cands,
-        fn(a, b) -> Order {
-            cand_order(a, b)
-        },
-    )
+fn hits_of[K, V](v: Ivf[K, V], top: List[Cand], k: u64) -> Result[List[Hit[K]], Error] {
     let mut out: List[Hit[K]] = list.new()
-    for c in cands {
+    for c in top {
         if list.len(out) == k {
             break
         }
@@ -118,37 +94,9 @@ fn holds(sorted: List[Bytes], key: Bytes) -> bool {
     }
 }
 
-// The FastScan kernel over one block: for each of its 32 vectors, the sum of
-// the query's 4-bit codes over the dimensions whose sign bit is set. Lane v
-// of the result is out[(v % 2) * 16 + v / 2].
-fn scan_block(signs: Bytes, luts: Bytes, pairs: u64, mut out: List[u16]) {
-    let low: Simd[u8, 32] = simd.splat(15)
-    let high: Simd[u8, 32] = simd.splat(16)
-    let mut all: Simd[u16, 16] = simd.splat(0)
-    let mut odd: Simd[u16, 16] = simd.splat(0)
-    let mut p = 0u64
-    while p < pairs {
-        let c: Simd[u8, 32] = list.lanes(signs, p * 32)
-        let t: Simd[u8, 32] = list.lanes(luts, p * 32)
-        let x: Simd[u16, 16] = simd.cast(simd.swizzle(t, c & low))
-        let y: Simd[u16, 16] = simd.cast(simd.swizzle(t, (c >> 4) | high))
-        all = simd.wrapping_add(all, x)
-        all = simd.wrapping_add(all, y)
-        odd = simd.wrapping_add(odd, x >> 8)
-        odd = simd.wrapping_add(odd, y >> 8)
-        p += 1
-    }
-    // The even vectors' sums are all - 256 * odd, exact because each is
-    // below 2^16.
-    let even = simd.wrapping_sub(all, odd << 8)
-    list.put_lanes(mut out, even, 16)
-    list.put_lanes(mut out, odd, 16)
-}
-
 // The query's residual against one cluster, rotated, and its 4-bit
 // quantization: q'_j ~ lo + delta * code_j.
 type Probe {
-    residual: List[i64],
     luts: Bytes,
     lo: f64,
     delta: f64,
@@ -160,19 +108,20 @@ type Probe {
 fn probe_of(
     metric: Metric,
     q: List[i8],
-    centroid: List[i8],
-    at: u64,
-    dims: u64,
+    centroid: Bytes,
     rotated_q: List[i64],
-    rotated_c: List[i64],
+    rotated_c: Option[Bytes],
     padded: u64,
 ) -> Probe {
     let mut residual: List[i64] = list.with_capacity(padded)
-    let mut lo = rotated_q[0] - rotated_c[0]
-    let mut hi = lo
+    let mut lo = 9223372036854775807i64
+    let mut hi = -9223372036854775808i64
     let mut total = 0i64
     for j in 0u64 .. padded {
-        let x = rotated_q[j] - rotated_c[j]
+        let x = match rotated_c {
+            Some(c) => rotated_q[j] - (int.truncate((list.word_le(c, j * 8) : u64)) : i64),
+            None => rotated_q[j],
+        }
         if x < lo {
             lo = x
         }
@@ -184,9 +133,9 @@ fn probe_of(
     }
     let mut dot = 0i64
     let mut d2 = 0i64
-    for j in 0u64 .. dims {
+    for j in 0u64 .. list.len(q) {
         let a: i64 = int.widen(q[j])
-        let c: i64 = int.widen(centroid[at + j])
+        let c: i64 = signed(centroid[j])
         dot += a * c
         d2 += (a - c) * (a - c)
     }
@@ -226,7 +175,6 @@ fn probe_of(
         }
     }
     Probe(
-        residual: take residual,
         luts: take luts,
         lo: lof,
         delta: delta,
@@ -242,23 +190,10 @@ fn probe_of(
 // Each centroid of one lineage scored against the query, in cluster order:
 // by inner product for Dot, by negated squared distance for L2. A larger
 // score is nearer.
-fn cluster_scores(metric: Metric, t: Trained, dims: u64, q: List[i8]) -> List[i64] {
+fn cluster_scores(t: Trained, dims: u64, q: Prepared) -> List[i64] {
     let mut out: List[i64] = list.with_capacity(t.clusters)
     for c in 0u64 .. t.clusters {
-        let mut s = 0i64
-        for j in 0u64 .. dims {
-            let a: i64 = int.widen(q[j])
-            let x: i64 = int.widen(t.centroids[c * dims + j])
-            match metric {
-                Dot => {
-                    s += a * x
-                },
-                L2 => {
-                    s -= (a - x) * (a - x)
-                },
-            }
-        }
-        list.push(mut out, s)
+        list.push(mut out, score_prepared(q, code_at(t.centroids, c, dims)))
     }
     take out
 }
@@ -317,7 +252,7 @@ fn allowed_bytes[K, V](v: Ivf[K, V], filter: Filter, key: Bytes) -> Result[bool,
     Ok(allows(filter, v.ordinal, decoded))
 }
 
-// Whether a generation newer than position `from` of `ids` mentions `key`.
+// Whether a generation newer than position `from` of `ids` places `key`.
 fn shadowed[K, V](
     tx: store.Tx,
     v: Ivf[K, V],
@@ -326,7 +261,7 @@ fn shadowed[K, V](
     key: Bytes,
 ) -> Result[bool, store.Error] {
     for j in from + 1 .. list.len(ids) {
-        if let Some(_) = store.fetch(tx, v.tables.mentions, (ids[j], clone(key)))? {
+        if store.contains(tx, v.tables.places, (ids[j], clone(key)))? {
             return Ok(true)
         }
     }
@@ -348,8 +283,7 @@ type GenPlan {
     id: u32,
     at: u64,
     lineage: u64,
-    fills: List[u32],
-    rows: u64
+    fills: List[u32]
 }
 
 // Bytes a query reads per row: an exact scan reads the row's code and key,
@@ -398,6 +332,14 @@ fn exact_is_cheaper(
     rows * row_bytes(dims) <= probe
 }
 
+// A slot the 1-bit pass kept: its block's position among the cluster's
+// planes, its slot there, and its section's position in the cluster's fetch.
+type Kept {
+    blk: u64,
+    slot: u64,
+    section: u64
+}
+
 // The `k` rows nearest `q` among the rows `tx` sees, nearest first, with
 // exact scores; equal scores rank in increasing primary key order, as in
 // form A. One probe budget covers every published generation: each
@@ -405,16 +347,15 @@ fn exact_is_cheaper(
 // (generation, cluster) pairs are ranked together, best first, and the
 // query reads at least `probes` of them, `probes` widened by a filter's
 // selectivity, and past those until `k` allowed rows are found or the
-// pairs run out. The tail's rows are scored exactly. A candidate's 1-bit
-// upper bound prunes it against the 10 * k best extended estimates; each
-// probed cluster fetches the refinement sections of its kept slots in one
-// fetch_many, and the 10 * k best are reranked exactly from their rows
-// through fetch_many.
+// pairs run out. The tail's rows are scored exactly. Until RERANK * k rows
+// are held, every allowed row of a probed cluster is scored exactly from
+// its code; after that only the rows whose 1-bit upper bound reaches the
+// worst score held. Each probed cluster fetches the sections of its kept
+// slots in one fetch_many, and no query reads the source.
 // With no image to read, or when a filter allows so few rows that reading
-// them all costs no more than probing, every row is scored exactly. A filter
-// with no bit set returns no hits and reads nothing. A row `filter` does not
-// allow is skipped before it is admitted or scored exactly, so the 10 * k
-// candidates are all allowed rows (Store 3.3).
+// them all costs no more than probing, every row is scored exactly from the
+// source. A filter with no bit set returns no hits and reads nothing. A row
+// `filter` does not allow is skipped before it is scored (Store 3.3).
 pub fn query_ivf[K, V](
     tx: store.Tx,
     v: Ivf[K, V],
@@ -433,7 +374,8 @@ pub fn query_ivf[K, V](
     if let Some(0) = passing {
         return Ok(list.new())
     }
-    let mut cands: List[Cand] = list.new()
+    let r = RERANK * k
+    let mut top: List[Cand] = list.new()
     let mut changed: List[Bytes] = list.new()
     let mut resume: Option[Bytes] = None
     loop {
@@ -451,13 +393,12 @@ pub fn query_ivf[K, V](
         let store.Tail(rows: take found, next: take after) = take page
         for (key, value) in found {
             let encoded = key_bytes(v, key)
-            if !allows(filter, v.ordinal, key) {
-                list.push(mut changed, take encoded)
-                continue
-            }
             if let Some(present) = view value {
-                let raw = exact_code(v, key, present)?
-                list.push(mut cands, Cand(key: clone(encoded), score: score(v.metric, q, raw)))
+                if k != 0 && allows(filter, v.ordinal, key) {
+                    let raw = exact_code(v, key, present)?
+                    let c = Cand(key: clone(encoded), score: score(v.metric, q, raw))
+                    admit(mut top, r, take c)
+                }
             }
             list.push(mut changed, take encoded)
         }
@@ -469,6 +410,7 @@ pub fn query_ivf[K, V](
     if k == 0 {
         return Ok(list.new())
     }
+    let prepared = prepare(v.metric, q)
     let projection = store.projection_row(tx, v.decl) ?=> |e| Store(e)
     let mut ids: List[u32] = list.new()
     for held in projection.generations {
@@ -492,36 +434,18 @@ pub fn query_ivf[K, V](
         }
         if of == list.len(lineals) {
             let t = lineage_of(tx, v, meta.lineage) ?=> |e| Store(e)
-            let scores = cluster_scores(v.metric, t, v.dims, q)
+            let scores = cluster_scores(t, v.dims, prepared)
             list.push(mut lineals, Lineal(id: meta.lineage, trained: take t, scores: take scores))
         }
         let count = lineals[of].trained.clusters
-        let mut fills: List[u32] = list.with_capacity(count)
-        for _ in 0u64 .. count {
-            list.push(mut fills, 0u32)
-        }
-        let mut rows = 0u64
-        let end: u32 = int.narrow(count)
-        let mut cursor = store.range(
-            tx,
-            v.tables.fill,
-            Included((generation, 0u32)),
-            Excluded((generation, end)),
-        )
-            ?=> |e| Store(e)
-        while let Some((key, filled)) = (store.next_in(tx, mut cursor) ?=> |e| Store(e)) {
-            let c: u64 = int.widen(key.1)
-            fills[c] = filled
-            rows += int.widen(filled)
+        let fills = fills_of(tx, v, generation, count) ?=> |e| Store(e)
+        for filled in fills {
             if filled != 0 {
+                indexed += int.widen(filled)
                 clusters += 1
             }
         }
-        indexed += rows
-        list.push(
-            mut plans,
-            GenPlan(id: generation, at: gi, lineage: of, fills: take fills, rows: rows),
-        )
+        list.push(mut plans, GenPlan(id: generation, at: gi, lineage: of, fills: take fills))
     }
     let asked: u64 = int.widen(probes)
     let mut wide = asked
@@ -533,182 +457,133 @@ pub fn query_ivf[K, V](
             wide = asked * widening(indexed, p)
         }
     }
-    let rotation = rotation_signs(v.padded)
-    let rotated_q = rotate(rotation, v.padded, widened(q, v.padded))
     let pairs = v.padded / 8
-    let section_slots = refinement_slots(v.padded)
-    let code_bytes = v.padded / 2
-    let record_bytes = 8 + code_bytes
-    let r = RERANK * k
-    let mut best: List[Est] = list.new()
+    let slots = section_slots(v.dims)
+    let mut rotated_q: List[i64] = list.new()
     let mut lanes: List[u16] = list.with_capacity(BATCH)
-    let mut zero: List[i64] = list.with_capacity(v.padded)
-    for _ in 0u64 .. v.padded {
-        list.push(mut zero, 0i64)
-    }
     let m = match v.metric {
         Dot => 1.0f64,
         L2 => 2.0f64,
     }
-    // One budget across every generation: the non-empty (generation,
-    // cluster) pairs ranked together, best first. A cluster counts toward
-    // the budget once it yields an allowed, unmasked slot, or is read
-    // against a full candidate list. Past the budget, probe outward only
-    // while fewer than k allowed rows are found.
-    let ranked = ranked_pairs(plans, lineals)
+    // A cluster counts toward the budget once it yields an allowed,
+    // unmasked row, or is read against a full list. Past the budget, probe
+    // outward only while fewer than k allowed rows are found.
     let mut counted = 0u64
-    for pair in ranked {
-        if counted >= wide && list.len(cands) + list.len(best) >= k {
+    for pair in ranked_pairs(plans, lineals) {
+        if counted >= wide && list.len(top) >= k {
             break
         }
         let plan = view plans[pair.plan]
         let lineal = view lineals[plan.lineage]
         let generation = plan.id
-        let gi = plan.at
-        let cluster = pair.cluster
-        let c32: u32 = int.narrow(cluster)
-        let filled = plan.fills[cluster]
-        let rotated_c = match lineal.id {
-            Some(
-                lineage,
-            ) => match store.fetch(tx, v.tables.rotated, (lineage, c32)) ?=> |e| Store(e) {
-                Some(take found) => take found,
-                None => return Error(Store(MigrationFault)),
-            },
-            None => clone(zero),
+        let c32: u32 = int.narrow(pair.cluster)
+        let filled = plan.fills[pair.cluster]
+        let full = list.len(top) == r
+        let mut probe: Option[Probe] = None
+        let mut bar = 0.0f64
+        if full {
+            if list.len(rotated_q) == 0 {
+                rotated_q = rotate(rotation_signs(v.padded), v.padded, widened(q, v.padded))
+            }
+            let rotated_c = match lineal.id {
+                Some(
+                    lineage,
+                ) => match store.fetch(tx, v.tables.rotated, (lineage, c32)) ?=> |e| Store(e) {
+                    Some(take found) if list.len(found) == v.padded * 8 => Some(take found),
+                    _ => return Error(Store(MigrationFault)),
+                },
+                None => None,
+            }
+            probe = Some(probe_of(
+                v.metric,
+                q,
+                code_at(lineal.trained.centroids, pair.cluster, v.dims),
+                rotated_q,
+                rotated_c,
+                v.padded,
+            ))
+            bar = to_f64(top[r - 1].score)
         }
-        let probe = probe_of(
-            v.metric,
-            q,
-            lineal.trained.centroids,
-            cluster * v.dims,
-            v.dims,
-            rotated_q,
-            rotated_c,
-            v.padded,
-        )
-        let block_count = (filled + 31) / 32
-        // The 1-bit pass reads only the sign planes. A slot that its
-        // bound, the filter, the tail or a newer generation rules out
-        // never reads its refinement section.
+        let blocks = (filled + 31) / 32
+        let mut held: List[Bytes] = list.with_capacity(int.widen(blocks))
         let mut kept: List[Kept] = list.new()
-        let mut sections: List[RefineKey] = list.new()
-        let mut lengths: List[u64] = list.new()
-        let mut blocks = store.range(
+        let mut sections: List[CodesKey] = list.new()
+        let mut cursor = store.range(
             tx,
-            v.tables.scan,
+            v.tables.planes,
             Included((generation, c32, 0u32)),
-            Excluded((generation, c32, block_count)),
+            Excluded((generation, c32, blocks)),
         )
             ?=> |e| Store(e)
-        for blk in 0u32 .. block_count {
+        for blk in 0u32 .. blocks {
             let Some(
-                (block_key, take block),
-            ) = (store.next_in(tx, mut blocks) ?=> |e| Store(e)) else {
+                (at, take raw),
+            ) = (store.next_in(tx, mut cursor) ?=> |e| Store(e)) else {
                 return Error(Store(MigrationFault))
             }
-            if block_key != (generation, c32, blk) {
+            let count = block_count(filled, blk)
+            if at != (generation, c32, blk) || !whole_planes(raw, v.padded, count) {
                 return Error(Store(MigrationFault))
             }
-            list.truncate(mut lanes, 0)
-            scan_block(block.signs, probe.luts, pairs, mut lanes)
-            let count = list.len(block.keys)
+            if let Some(p) = view probe {
+                list.truncate(mut lanes, 0)
+                scan_block(raw, p.luts, pairs, mut lanes)
+            }
+            let factors = pairs * BATCH
+            let mut last = slots * BATCH
             for slot in 0u64 .. count {
-                let acc: u64 = int.widen(lanes[(slot % 2) * 16 + slot / 2])
-                let pop: u64 = int.widen(block.pop[slot])
-                let signed = 2.0 * probe.lo * to_f64(int.narrow(pop))
-                    + 2.0 * probe.delta * to_f64(int.narrow(acc)) -
-                    probe.total
-                let upper = probe.centre
-                    + block.base[slot]
-                    + m * (block.f[slot] * signed + block.g[slot] * probe.norm)
-                if list.len(best) == r && !float.gt(upper, best[r - 1].est) {
+                if let Some(p) = view probe {
+                    let sum: i64 = int.widen(lanes[(slot % 2) * 16 + slot / 2])
+                    let pop: u32 = list.word_le(raw, factors + count * 24 + slot * 4)
+                    let turned = 2.0 * p.lo * to_f64(int.widen(pop)) + 2.0 * p.delta * to_f64(sum) -
+                        p.total
+                    let base = f64_at(raw, factors + slot * 8)
+                    let f = f64_at(raw, factors + (count + slot) * 8)
+                    let g = f64_at(raw, factors + (2 * count + slot) * 8)
+                    if float.lt(p.centre + base + m * (f * turned + g * p.norm), bar) {
+                        continue
+                    }
+                }
+                if !allowed_bytes(v, filter, slot_key(raw, v.padded, count, slot))? {
                     continue
                 }
-                let key = view block.keys[slot]
-                if !allowed_bytes(v, filter, key)? {
-                    continue
-                }
-                if holds(changed, key) || (shadowed(tx, v, ids, gi, key) ?=> |e| Store(e)) {
-                    continue
-                }
-                let part = slot / section_slots
-                let section_key: RefineKey = (generation, c32, blk, int.narrow(part))
-                let n = list.len(sections)
-                if n == 0 || sections[n - 1] != section_key {
-                    let first = part * section_slots
-                    list.push(mut sections, section_key)
-                    list.push(
-                        mut lengths,
-                        (order.min(first + section_slots, count) - first) * record_bytes,
-                    )
+                let part = slot / slots
+                if part != last {
+                    last = part
+                    list.push(mut sections, (generation, c32, blk, int.narrow(part)))
                 }
                 list.push(
                     mut kept,
-                    Kept(
-                        key: clone(key),
-                        section: list.len(sections) - 1,
-                        at: (slot % section_slots) * record_bytes,
-                        upper: upper,
-                        base: block.base[slot],
-                    ),
+                    Kept(blk: int.widen(blk), slot: slot, section: list.len(sections) - 1),
                 )
             }
+            list.push(mut held, take raw)
         }
-        if list.len(kept) == 0 {
-            if list.len(best) == r {
-                counted += 1
-            }
-            continue
-        }
-        counted += 1
-        let codes = store.fetch_many(tx, v.tables.refine, sections) ?=> |e| Store(e)
-        for i in 0u64 .. list.len(sections) {
-            let ok = match view codes[i] {
-                Some(section) => list.len(section) == lengths[i],
-                None => false,
-            }
-            if !ok {
-                return Error(Store(MigrationFault))
-            }
-        }
+        let mut found = full
+        let codes = store.fetch_many(tx, v.tables.codes, sections) ?=> |e| Store(e)
         for c in kept {
-            // The bar may have risen since the 1-bit pass kept the slot.
-            if list.len(best) == r && !float.gt(c.upper, best[r - 1].est) {
-                continue
-            }
+            let within = c.slot % slots
             let Some(section) = view codes[c.section] else {
                 return Error(Store(MigrationFault))
             }
-            let h = float.from_bits64(list.word_le(section, c.at))
-            let mut z = 0i64
-            for i in 0u64 .. code_bytes {
-                let b = section[c.at + 8 + i]
-                let lo: i64 = int.widen(b & 15)
-                let hi: i64 = int.widen(b >> 4)
-                z += (2 * lo - 15) * probe.residual[2 * i]
-                    + (2 * hi - 15) * probe.residual[2 * i + 1]
+            if list.len(section) < (within + 1) * v.dims {
+                return Error(Store(MigrationFault))
             }
-            admit(
-                mut best,
-                r,
-                Est(key: clone(c.key), est: probe.centre + c.base + m * h * to_f64(z)),
-            )
+            let near = score_prepared(prepared, code_at(section, within, v.dims))
+            let count = block_count(filled, int.narrow(c.blk))
+            let key = slot_key(held[c.blk], v.padded, count, c.slot)
+            if !enters(top, r, near, key) {
+                continue
+            }
+            if holds(changed, key) || (shadowed(tx, v, ids, plan.at, key) ?=> |e| Store(e)) {
+                continue
+            }
+            found = true
+            admit(mut top, r, Cand(key: clone(key), score: near))
+        }
+        if found {
+            counted += 1
         }
     }
-    let mut keys: List[K] = list.with_capacity(list.len(best))
-    for e in best {
-        list.push(
-            mut keys,
-            std.codec.decode_key(store.key_codec(v.source), e.key) ?=> |x| Store(Decode(x)),
-        )
-    }
-    let rows = store.fetch_many(tx, v.source, keys) ?=> |e| Store(e)
-    for i in 0u64 .. list.len(keys) {
-        if let Some(row) = view rows[i] {
-            let raw = exact_code(v, keys[i], row)?
-            list.push(mut cands, Cand(key: clone(best[i].key), score: score(v.metric, q, raw)))
-        }
-    }
-    hits_of(v, mut cands, k)
+    hits_of(v, top, k)
 }

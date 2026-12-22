@@ -8,6 +8,7 @@ pkg_v1.Package(
     sources: [
         ("vector.hirsel", "vector"),
         ("distance.hirsel", "vector"),
+        ("block.hirsel", "vector"),
         ("ivf.hirsel", "vector"),
         ("ivf-query.hirsel", "vector"),
     ],

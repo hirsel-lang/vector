@@ -63,7 +63,7 @@ type CodesKey = (u32, u32, u32, u32)
 
 // `fills` holds a generation's non-empty clusters in increasing order, each
 // as its number and its row count in u32 LE. A lineage is its centroids end
-// to end, and `rotated` one rotated centroid in i64 LE.
+// to end, and `rotated` one rotated centroid halved in i32 LE.
 type IvfTables: shareable + send {
     planes: store.Table[PlanesKey, Bytes],
     codes: store.Table[CodesKey, Bytes],
@@ -229,15 +229,122 @@ fn rotation_signs(padded: u64) -> List[i64] {
 }
 
 fn hadamard(mut x: List[i64], n: u64) {
-    let mut h = 1u64
+    let mut i = 0u64
+    while i < n {
+        let x0 = x[i]
+        let x1 = x[i + 1]
+        let x2 = x[i + 2]
+        let x3 = x[i + 3]
+        let x4 = x[i + 4]
+        let x5 = x[i + 5]
+        let x6 = x[i + 6]
+        let x7 = x[i + 7]
+        let a0 = int.wrapping_add(x0, x1)
+        let a1 = int.wrapping_sub(x0, x1)
+        let a2 = int.wrapping_add(x2, x3)
+        let a3 = int.wrapping_sub(x2, x3)
+        let a4 = int.wrapping_add(x4, x5)
+        let a5 = int.wrapping_sub(x4, x5)
+        let a6 = int.wrapping_add(x6, x7)
+        let a7 = int.wrapping_sub(x6, x7)
+        let b0 = int.wrapping_add(a0, a2)
+        let b1 = int.wrapping_add(a1, a3)
+        let b2 = int.wrapping_sub(a0, a2)
+        let b3 = int.wrapping_sub(a1, a3)
+        let b4 = int.wrapping_add(a4, a6)
+        let b5 = int.wrapping_add(a5, a7)
+        let b6 = int.wrapping_sub(a4, a6)
+        let b7 = int.wrapping_sub(a5, a7)
+        x[i] = int.wrapping_add(b0, b4)
+        x[i + 1] = int.wrapping_add(b1, b5)
+        x[i + 2] = int.wrapping_add(b2, b6)
+        x[i + 3] = int.wrapping_add(b3, b7)
+        x[i + 4] = int.wrapping_sub(b0, b4)
+        x[i + 5] = int.wrapping_sub(b1, b5)
+        x[i + 6] = int.wrapping_sub(b2, b6)
+        x[i + 7] = int.wrapping_sub(b3, b7)
+        i += 8
+    }
+    let mut h = 8u64
     while h < n {
         let mut i = 0u64
         while i < n {
-            for j in i .. i + h {
-                let a = x[j]
-                let b = x[j + h]
-                x[j] = a + b
-                x[j + h] = a - b
+            let mut j = i
+            let end = i + h
+            while j < end {
+                let a0 = x[j]
+                let b0 = x[j + h]
+                let a1 = x[j + 1]
+                let b1 = x[j + h + 1]
+                let a2 = x[j + 2]
+                let b2 = x[j + h + 2]
+                let a3 = x[j + 3]
+                let b3 = x[j + h + 3]
+                x[j] = int.wrapping_add(a0, b0)
+                x[j + h] = int.wrapping_sub(a0, b0)
+                x[j + 1] = int.wrapping_add(a1, b1)
+                x[j + h + 1] = int.wrapping_sub(a1, b1)
+                x[j + 2] = int.wrapping_add(a2, b2)
+                x[j + h + 2] = int.wrapping_sub(a2, b2)
+                x[j + 3] = int.wrapping_add(a3, b3)
+                x[j + h + 3] = int.wrapping_sub(a3, b3)
+                j += 4
+            }
+            i += 2 * h
+        }
+        h *= 2
+    }
+}
+
+fn hadamard_i32(mut x: List[i32], n: u64) {
+    let mut i = 0u64
+    while i < n {
+        let x0 = x[i]
+        let x1 = x[i + 1]
+        let x2 = x[i + 2]
+        let x3 = x[i + 3]
+        let x4 = x[i + 4]
+        let x5 = x[i + 5]
+        let x6 = x[i + 6]
+        let x7 = x[i + 7]
+        let a0 = int.wrapping_add(x0, x1)
+        let a1 = int.wrapping_sub(x0, x1)
+        let a2 = int.wrapping_add(x2, x3)
+        let a3 = int.wrapping_sub(x2, x3)
+        let a4 = int.wrapping_add(x4, x5)
+        let a5 = int.wrapping_sub(x4, x5)
+        let a6 = int.wrapping_add(x6, x7)
+        let a7 = int.wrapping_sub(x6, x7)
+        let b0 = int.wrapping_add(a0, a2)
+        let b1 = int.wrapping_add(a1, a3)
+        let b2 = int.wrapping_sub(a0, a2)
+        let b3 = int.wrapping_sub(a1, a3)
+        let b4 = int.wrapping_add(a4, a6)
+        let b5 = int.wrapping_add(a5, a7)
+        let b6 = int.wrapping_sub(a4, a6)
+        let b7 = int.wrapping_sub(a5, a7)
+        x[i] = int.wrapping_add(b0, b4)
+        x[i + 1] = int.wrapping_add(b1, b5)
+        x[i + 2] = int.wrapping_add(b2, b6)
+        x[i + 3] = int.wrapping_add(b3, b7)
+        x[i + 4] = int.wrapping_sub(b0, b4)
+        x[i + 5] = int.wrapping_sub(b1, b5)
+        x[i + 6] = int.wrapping_sub(b2, b6)
+        x[i + 7] = int.wrapping_sub(b3, b7)
+        i += 8
+    }
+    let mut h = 8u64
+    while h < n {
+        let mut i = 0u64
+        while i < n {
+            let mut j = i
+            let end = i + h
+            while j < end {
+                let a: Simd[i32, 8] = list.lanes(x, j)
+                let b: Simd[i32, 8] = list.lanes(x, j + h)
+                list.set_lanes(mut x, j, simd.wrapping_add(a, b))
+                list.set_lanes(mut x, j + h, simd.wrapping_sub(a, b))
+                j += 8
             }
             i += 2 * h
         }
@@ -252,6 +359,46 @@ fn rotate(signs: List[i64], padded: u64, take x: List[i64]) -> List[i64] {
             y[j] = y[j] * signs[round * padded + j]
         }
         hadamard(mut y, padded)
+    }
+    take y
+}
+
+// Rotates `v` padded to `padded` and returns each coordinate halved. Every
+// coordinate is even after two Walsh-Hadamard rounds, so halving before round
+// three is exact and keeps every value within i32 for all padded <= 4096.
+fn rotate_once_half(v: List[i8], padded: u64) -> List[i32] {
+    let mut y: List[i32] = list.with_capacity(padded)
+    for x in v {
+        list.push(mut y, int.widen(x))
+    }
+    while list.len(y) < padded {
+        list.push(mut y, 0i32)
+    }
+    let mut state = ROTATION_SEED
+    let mut bits = 0u64
+    let mut left = 0u64
+    for round in 0u64 .. 3 {
+        let mut j = 0u64
+        while j < padded {
+            if left == 0 {
+                state = store.splitmix64(state)
+                bits = state
+                left = 64
+            }
+            if round == 2 {
+                if bits & 1 == 1 {
+                    y[j] = int.wrapping_sub(0i32, y[j] >> 1)
+                } else {
+                    y[j] = y[j] >> 1
+                }
+            } else if bits & 1 == 1 {
+                y[j] = int.wrapping_sub(0i32, y[j])
+            }
+            bits = bits >> 1
+            left -= 1
+            j += 1
+        }
+        hadamard_i32(mut y, padded)
     }
     take y
 }
@@ -637,24 +784,7 @@ fn fold_generation[K, V](
     held_generation(tx, v, meta)
 }
 
-// Centroid `cluster` of lineage `id`, rotated; None for the untrained one,
-// whose centroid is zero.
-fn rotated_centroid[K, V](
-    tx: store.Tx,
-    v: Ivf[K, V],
-    id: Option[u32],
-    cluster: u64,
-) -> Result[Option[Bytes], store.Error] {
-    let Some(lineage) = id else {
-        return Ok(None)
-    }
-    match store.fetch(tx, v.tables.rotated, (lineage, int.narrow(cluster)))? {
-        Some(take found) if list.len(found) == v.padded * 8 => Ok(Some(take found)),
-        _ => Error(MigrationFault),
-    }
-}
-
-// Stores `trained` as lineage `id`, with each centroid rotated.
+// Stores `trained` as lineage `id`, with each centroid rotated and halved.
 fn put_lineage[K, V](
     mut tx: store.Tx,
     v: Ivf[K, V],
@@ -664,9 +794,9 @@ fn put_lineage[K, V](
     let rotation = rotation_signs(v.padded)
     for c in 0u64 .. list.len(trained) / v.dims {
         let centroid = signed_code(code_at(trained, c, v.dims))
-        let mut turned: Bytes = list.with_capacity(v.padded * 8)
+        let mut turned: Bytes = list.with_capacity(v.padded * 4)
         for x in rotate(rotation, v.padded, widened(centroid, v.padded)) {
-            list.put_word_le(mut turned, (int.truncate(x) : u64))
+            list.put_word_le(mut turned, (int.truncate(x >> 1) : u32))
         }
         store.put(mut tx, v.tables.rotated, (id, int.narrow(c)), take turned)?
     }

@@ -111,6 +111,7 @@ fn ivf_shapes(clock: Clock, random: Random) -> Result[(), ()] waits {
         Case(rows: 1024, dims: 65, clusters: 16, probes: 4, least: 95),
         Case(rows: 3000, dims: 128, clusters: 32, probes: 4, least: 95),
         Case(rows: 512, dims: 768, clusters: 8, probes: 2, least: 95),
+        Case(rows: 256, dims: 1536, clusters: 4, probes: 2, least: 95),
     ]
     let metrics: Inline[vector.Metric, 2] = [L2, Dot]
     for metric in metrics {

@@ -127,83 +127,238 @@ fn holds(sorted: List[Bytes], key: Bytes) -> bool {
 // The query's residual against one cluster, rotated, and its 4-bit
 // quantization: q'_j ~ lo + delta * code_j.
 type Probe {
-    luts: Bytes,
-    lo: f64,
-    delta: f64,
+    lo2: f64,
+    delta2: f64,
     total: f64,
     centre: f64,
     norm: f64
 }
 
-// The 4-bit code nearest `x * scale`, which lies in 0 .. 15: adding 2^52
-// rounds it into the low bits of the sum.
-fn level(x: i64, scale: f64) -> u64 {
-    float.to_bits64(to_f64(x) * scale + 4503599627370496.0) & 15
-}
-
 fn probe_of(
-    metric: Metric,
-    q: List[i8],
-    centroid: Bytes,
-    rotated_q: List[i64],
-    rotated_c: Option[Bytes],
+    m: f64,
+    cluster_score: i64,
+    d2: i64,
+    rotated_q: List[i32],
+    rotated_c: Bytes,
     padded: u64,
+    mut residual: List[i32],
+    mut luts: Bytes,
 ) -> Probe {
-    let mut residual: List[i64] = list.with_capacity(padded)
-    let mut lo = 9223372036854775807i64
-    let mut hi = -9223372036854775808i64
+    let mut lo = 2147483647i32
+    let mut hi = -2147483648i32
     let mut total = 0i64
-    for j in 0u64 .. padded {
-        let x = match rotated_c {
-            Some(c) => rotated_q[j] - (int.truncate((list.word_le(c, j * 8) : u64)) : i64),
-            None => rotated_q[j],
+    let rlen = list.len(rotated_c)
+    if rlen == padded * 4 {
+        let mut vlo: Simd[i32, 8] = simd.splat(2147483647i32)
+        let mut vhi: Simd[i32, 8] = simd.splat(-2147483648i32)
+        let mut vsum: Simd[i32, 8] = simd.splat(0i32)
+        let mut j = 0u64
+        let mut at = 0u64
+        // By Cauchy-Schwarz each lane's partial sum is bounded by
+        // sqrt(padded / 8) * 127.5 * padded^2 <= 1.52e9 < 2^31 for padded <= 1024.
+        if padded <= 1024 {
+            while j + 16 <= padded {
+                let rq0: Simd[i32, 8] = list.lanes(rotated_q, j)
+                let rc0: Simd[i32, 8] = simd.cast((list.lanes(rotated_c, at) : Simd[u8, 32]))
+                let d0 = simd.wrapping_sub(rq0, rc0)
+                list.set_lanes(mut residual, j, d0)
+                vlo = vlo ^ ((vlo ^ d0) & simd.lt(d0, vlo))
+                vhi = vhi ^ ((vhi ^ d0) & simd.lt(vhi, d0))
+                vsum = simd.wrapping_add(vsum, d0)
+
+                let rq1: Simd[i32, 8] = list.lanes(rotated_q, j + 8)
+                let rc1: Simd[i32, 8] = simd.cast((list.lanes(rotated_c, at + 32) : Simd[u8, 32]))
+                let d1 = simd.wrapping_sub(rq1, rc1)
+                list.set_lanes(mut residual, j + 8, d1)
+                vlo = vlo ^ ((vlo ^ d1) & simd.lt(d1, vlo))
+                vhi = vhi ^ ((vhi ^ d1) & simd.lt(vhi, d1))
+                vsum = simd.wrapping_add(vsum, d1)
+
+                j += 16
+                at += 64
+            }
+            while j < padded {
+                let rq: Simd[i32, 8] = list.lanes(rotated_q, j)
+                let rc: Simd[i32, 8] = simd.cast((list.lanes(rotated_c, at) : Simd[u8, 32]))
+                let d = simd.wrapping_sub(rq, rc)
+                list.set_lanes(mut residual, j, d)
+                vlo = vlo ^ ((vlo ^ d) & simd.lt(d, vlo))
+                vhi = vhi ^ ((vhi ^ d) & simd.lt(vhi, d))
+                vsum = simd.wrapping_add(vsum, d)
+                j += 8
+                at += 32
+            }
+            let mut sl: Inline[i32, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+            inline.set_lanes(mut sl, 0, vsum)
+            let s0: i64 = int.widen(sl[0])
+            let s1: i64 = int.widen(sl[1])
+            let s2: i64 = int.widen(sl[2])
+            let s3: i64 = int.widen(sl[3])
+            let s4: i64 = int.widen(sl[4])
+            let s5: i64 = int.widen(sl[5])
+            let s6: i64 = int.widen(sl[6])
+            let s7: i64 = int.widen(sl[7])
+            total = s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7
+        } else {
+            let mut lanes: Inline[i32, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+            while j < padded {
+                let rq: Simd[i32, 8] = list.lanes(rotated_q, j)
+                let rc: Simd[i32, 8] = simd.cast((list.lanes(rotated_c, at) : Simd[u8, 32]))
+                let d = simd.wrapping_sub(rq, rc)
+                list.set_lanes(mut residual, j, d)
+                vlo = vlo ^ ((vlo ^ d) & simd.lt(d, vlo))
+                vhi = vhi ^ ((vhi ^ d) & simd.lt(vhi, d))
+                inline.set_lanes(mut lanes, 0, d)
+                let s0: i64 = int.widen(lanes[0])
+                let s1: i64 = int.widen(lanes[1])
+                let s2: i64 = int.widen(lanes[2])
+                let s3: i64 = int.widen(lanes[3])
+                let s4: i64 = int.widen(lanes[4])
+                let s5: i64 = int.widen(lanes[5])
+                let s6: i64 = int.widen(lanes[6])
+                let s7: i64 = int.widen(lanes[7])
+                total = int.wrapping_add(total, s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7)
+                j += 8
+                at += 32
+            }
         }
-        if x < lo {
-            lo = x
+        let mut lol: Inline[i32, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        let mut hil: Inline[i32, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        inline.set_lanes(mut lol, 0, vlo)
+        inline.set_lanes(mut hil, 0, vhi)
+        for k in 0u64 .. 8 {
+            if lol[k] < lo {
+                lo = lol[k]
+            }
+            if hil[k] > hi {
+                hi = hil[k]
+            }
         }
-        if x > hi {
-            hi = x
+    } else if rlen == 0 {
+        let mut vlo: Simd[i32, 8] = simd.splat(2147483647i32)
+        let mut vhi: Simd[i32, 8] = simd.splat(-2147483648i32)
+        let mut lanes: Inline[i32, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        let mut j = 0u64
+        while j < padded {
+            let rq: Simd[i32, 8] = list.lanes(rotated_q, j)
+            list.set_lanes(mut residual, j, rq)
+            vlo = vlo ^ ((vlo ^ rq) & simd.lt(rq, vlo))
+            vhi = vhi ^ ((vhi ^ rq) & simd.lt(vhi, rq))
+            inline.set_lanes(mut lanes, 0, rq)
+            let s0: i64 = int.widen(lanes[0])
+            let s1: i64 = int.widen(lanes[1])
+            let s2: i64 = int.widen(lanes[2])
+            let s3: i64 = int.widen(lanes[3])
+            let s4: i64 = int.widen(lanes[4])
+            let s5: i64 = int.widen(lanes[5])
+            let s6: i64 = int.widen(lanes[6])
+            let s7: i64 = int.widen(lanes[7])
+            total = int.wrapping_add(total, s0 + s1 + s2 + s3 + s4 + s5 + s6 + s7)
+            j += 8
         }
-        total += x
-        list.push(mut residual, x)
-    }
-    let mut dot = 0i64
-    let mut d2 = 0i64
-    for j in 0u64 .. list.len(q) {
-        let a: i64 = int.widen(q[j])
-        let c: i64 = signed(centroid[j])
-        dot += a * c
-        d2 += (a - c) * (a - c)
-    }
-    let lof = to_f64(lo)
-    let delta = (to_f64(hi) - lof) / 15.0
-    let scale = if float.eq(delta, 0.0) {
-        0.0f64
+        let mut lol: Inline[i32, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        let mut hil: Inline[i32, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
+        inline.set_lanes(mut lol, 0, vlo)
+        inline.set_lanes(mut hil, 0, vhi)
+        for k in 0u64 .. 8 {
+            if lol[k] < lo {
+                lo = lol[k]
+            }
+            if hil[k] > hi {
+                hi = hil[k]
+            }
+        }
     } else {
-        1.0 / delta
+        let mut j = 0u64
+        let mut at = 0u64
+        while j < padded {
+            let c64: i64 = int.truncate((list.word_le(rotated_c, at) : u64))
+            let c32: i32 = int.truncate(c64 >> 1)
+            let x = int.wrapping_sub(rotated_q[j], c32)
+            if x < lo {
+                lo = x
+            }
+            if x > hi {
+                hi = x
+            }
+            let xw: i64 = int.widen(x)
+            total = int.wrapping_add(total, xw)
+            residual[j] = x
+            j += 1
+            at += 8
+        }
     }
-    let mut luts: Bytes = list.with_capacity(padded * 4)
+    let lo_u32: u32 = int.truncate(lo)
+    let hi_u32: u32 = int.truncate(hi)
+    let range: u64 = int.widen(int.wrapping_sub(hi_u32, lo_u32))
+    let mult: u64 = if range == 0 {
+        0u64
+    } else {
+        (15u64 << 48) / range
+    }
+    let half: u64 = 1u64 << 47
+    let v_lo: Simd[i32, 8] = simd.splat(lo)
+    let mut diffs: Inline[u32, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
     let mut j = 0u64
+    let mut at = 0u64
     while j < padded {
-        // Byte m of the two words is the sum of the codes whose bit is set
-        // in m, at most 60.
-        let low = level(residual[j] - lo, scale) * 0x0100010001000100u64
-            + level(residual[j + 1] - lo, scale) * 0x0101000001010000u64
-            + level(residual[j + 2] - lo, scale) * 0x0101010100000000u64
-        list.put_word_le(mut luts, low)
-        list.put_word_le(mut luts, low + level(residual[j + 3] - lo, scale) * 0x0101010101010101u64)
-        j += 4
+        // Byte m of each 16-byte LUT is the sum of the codes whose bit is set
+        // in m, at most 60. Process 8 elements (two 16-byte LUTs) per step.
+        let r: Simd[i32, 8] = list.lanes(residual, j)
+        let d: Simd[u32, 8] = simd.cast(simd.wrapping_sub(r, v_lo))
+        inline.set_lanes(mut diffs, 0, d)
+        let d0: u64 = int.widen(diffs[0])
+        let d1: u64 = int.widen(diffs[1])
+        let d2: u64 = int.widen(diffs[2])
+        let d3: u64 = int.widen(diffs[3])
+        let l0 = int.wrapping_add(int.wrapping_mul(d0, mult), half) >> 48
+        let l1 = int.wrapping_add(int.wrapping_mul(d1, mult), half) >> 48
+        let l2 = int.wrapping_add(int.wrapping_mul(d2, mult), half) >> 48
+        let l3 = int.wrapping_add(int.wrapping_mul(d3, mult), half) >> 48
+        let low0 = int.wrapping_add(
+            int.wrapping_add(
+                int.wrapping_mul(l0, 0x0100010001000100u64),
+                int.wrapping_mul(l1, 0x0101000001010000u64),
+            ),
+            int.wrapping_mul(l2, 0x0101010100000000u64),
+        )
+        let hi0 = int.wrapping_add(low0, int.wrapping_mul(l3, 0x0101010101010101u64))
+
+        let d4: u64 = int.widen(diffs[4])
+        let d5: u64 = int.widen(diffs[5])
+        let d6: u64 = int.widen(diffs[6])
+        let d7: u64 = int.widen(diffs[7])
+        let l4 = int.wrapping_add(int.wrapping_mul(d4, mult), half) >> 48
+        let l5 = int.wrapping_add(int.wrapping_mul(d5, mult), half) >> 48
+        let l6 = int.wrapping_add(int.wrapping_mul(d6, mult), half) >> 48
+        let l7 = int.wrapping_add(int.wrapping_mul(d7, mult), half) >> 48
+        let low1 = int.wrapping_add(
+            int.wrapping_add(
+                int.wrapping_mul(l4, 0x0100010001000100u64),
+                int.wrapping_mul(l5, 0x0101000001010000u64),
+            ),
+            int.wrapping_mul(l6, 0x0101010100000000u64),
+        )
+        let hi1 = int.wrapping_add(low1, int.wrapping_mul(l7, 0x0101010101010101u64))
+
+        let out32: Simd[u8, 32] = simd.cast((simd.from([low0, hi0, low1, hi1]) : Simd[u64, 4]))
+        list.set_lanes(mut luts, at, out32)
+        j += 8
+        at += 32
     }
+    let lo64: i64 = int.widen(lo)
+    let hi64: i64 = int.widen(hi)
+    let lof: f64 = float.from_int(lo64)
+    let hif: f64 = float.from_int(hi64)
+    let delta = (hif - lof) / 15.0
+    let totf: f64 = float.from_int(total)
+    let d2f: f64 = float.from_int(d2)
     Probe(
-        luts: take luts,
-        lo: lof,
-        delta: delta,
-        total: to_f64(total),
-        centre: match metric {
-            Dot => to_f64(dot),
-            L2 => 0.0 - to_f64(d2),
-        },
-        norm: float.sqrt(to_f64(d2)),
+        lo2: 4.0 * m * lof,
+        delta2: 4.0 * m * delta,
+        total: 2.0 * m * totf,
+        centre: float.from_int(cluster_score),
+        norm: m * float.sqrt(d2f),
     )
 }
 
@@ -606,35 +761,109 @@ fn search[K, V](
     let mut plans: List[GenPlan] = list.new()
     let mut indexed = 0u64
     let mut clusters = 0u64
-    for gi in 0u64 .. list.len(ids) {
-        let generation = ids[gi]
-        let Some(meta) = store.fetch(tx, v.tables.gens, generation) ?=> |e| Store(e) else {
-            continue
-        }
-        if meta.made != now {
-            return exact_scan(tx, v, q, k, filter)
-        }
-        let mut of = list.len(lineals)
-        for j in 0u64 .. list.len(lineals) {
-            if lineals[j].id == meta.lineage {
-                of = j
-                break
+    if list.len(ids) == 1 {
+        let generation = ids[0]
+        if let Some(meta) = store.fetch(tx, v.tables.gens, generation) ?=> |e| Store(e) {
+            if meta.made != now {
+                return exact_scan(tx, v, q, k, filter)
             }
-        }
-        if of == list.len(lineals) {
             let t = lineage_of(tx, v, meta.lineage) ?=> |e| Store(e)
+            let count = t.clusters
             let scores = cluster_scores(t, v.dims, prepared)
             list.push(mut lineals, Lineal(id: meta.lineage, trained: take t, scores: take scores))
+            let fills = fills_of(tx, v, generation, count) ?=> |e| Store(e)
+            for filled in fills {
+                if filled != 0 {
+                    indexed += int.widen(filled)
+                    clusters += 1
+                }
+            }
+            list.push(mut plans, GenPlan(id: generation, at: 0, lineage: 0, fills: take fills))
         }
-        let count = lineals[of].trained.clusters
-        let fills = fills_of(tx, v, generation, count) ?=> |e| Store(e)
-        for filled in fills {
-            if filled != 0 {
-                indexed += int.widen(filled)
-                clusters += 1
+    } else if list.len(ids) > 1 {
+        let metas = store.fetch_many(tx, v.tables.gens, ids) ?=> |e| Store(e)
+        let mut active_gens: List[(u64, u32, Option[u32])] = list.new()
+        let mut active_ids: List[u32] = list.new()
+        let mut lineage_ids: List[u32] = list.new()
+        let mut has_untrained = false
+        for gi in 0u64 .. list.len(ids) {
+            let Some(meta) = view metas[gi] else {
+                continue
+            }
+            if meta.made != now {
+                return exact_scan(tx, v, q, k, filter)
+            }
+            list.push(mut active_gens, (gi, ids[gi], meta.lineage))
+            list.push(mut active_ids, ids[gi])
+            if let Some(lid) = meta.lineage {
+                let mut seen = false
+                for held in lineage_ids {
+                    if held == lid {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    list.push(mut lineage_ids, lid)
+                }
+            } else {
+                has_untrained = true
             }
         }
-        list.push(mut plans, GenPlan(id: generation, at: gi, lineage: of, fills: take fills))
+        let mut lineage_rows = store.fetch_many(tx, v.tables.lineages, lineage_ids) ?=> |e| Store(e)
+        let fill_rows = store.fetch_many(tx, v.tables.fills, active_ids) ?=> |e| Store(e)
+        for li in 0u64 .. list.len(lineage_ids) {
+            let Some(take found) = replace(mut lineage_rows[li], None) else {
+                return Error(Store(MigrationFault))
+            }
+            let cl = list.len(found) / v.dims
+            if cl == 0 || list.len(found) != cl * v.dims {
+                return Error(Store(MigrationFault))
+            }
+            let t = Trained(id: Some(lineage_ids[li]), clusters: cl, centroids: take found)
+            let scores = cluster_scores(t, v.dims, prepared)
+            list.push(
+                mut lineals,
+                Lineal(id: Some(lineage_ids[li]), trained: take t, scores: take scores),
+            )
+        }
+        if has_untrained {
+            let t = untrained(v.dims)
+            let scores = cluster_scores(t, v.dims, prepared)
+            list.push(mut lineals, Lineal(id: None, trained: take t, scores: take scores))
+        }
+        for ai in 0u64 .. list.len(active_gens) {
+            let (gi, generation, lineage_id) = active_gens[ai]
+            let mut of = 0u64
+            for j in 0u64 .. list.len(lineals) {
+                if lineals[j].id == lineage_id {
+                    of = j
+                    break
+                }
+            }
+            let count = lineals[of].trained.clusters
+            let mut fills: List[u32] = list.new()
+            list.fill(mut fills, count, 0u32)
+            if let Some(raw) = view fill_rows[ai] {
+                if list.len(raw) % 8 != 0 {
+                    return Error(Store(MigrationFault))
+                }
+                for fi in 0u64 .. list.len(raw) / 8 {
+                    let cluster: u32 = list.word_le(raw, fi * 8)
+                    let at: u64 = int.widen(cluster)
+                    if at >= count {
+                        return Error(Store(MigrationFault))
+                    }
+                    let filled: u32 = list.word_le(raw, fi * 8 + 4)
+                    fills[at] = filled
+                    if filled != 0 {
+                        indexed += int.widen(filled)
+                        clusters += 1
+                    }
+                }
+            }
+            list.push(mut plans, GenPlan(id: generation, at: gi, lineage: of, fills: take fills))
+        }
     }
     // The clusters to read, and whether a 1-bit bound may rule a row out.
     let mut wide = clusters
@@ -654,12 +883,19 @@ fn search[K, V](
     }
     let pairs = v.padded / 8
     let slots = section_slots(v.dims)
-    let mut rotated_q: List[i64] = list.new()
+    let mut rotated_q: List[i32] = list.new()
+    let mut residual: List[i32] = list.new()
+    let mut luts: Bytes = list.new()
+    let mut prepared_l2: Option[Prepared] = None
     let mut sums: Bytes = list.new()
     list.fill(mut sums, 2 * BATCH, 0u8)
     let m = match v.metric {
         Dot => 1.0f64,
         L2 => 2.0f64,
+    }
+    let all_admit = match filter {
+        Every => list.len(changed) == 0 && list.len(ids) == 1,
+        Only(_) => false,
     }
     let ranked = ranked_pairs(plans, lineals)
     let mut next = 0u64
@@ -690,6 +926,46 @@ fn search[K, V](
             next += 1
         }
         let planes = store.fetch_many(tx, v.tables.planes, keys) ?=> |e| Store(e)
+        // Batch-fetch the rotated centroids for every cluster in this read
+        // that can reach a full bar and need a 1-bit probe.
+        let mut rot_keys: List[(u32, u32)] = list.new()
+        let mut rot_slot: List[Option[u64]] = list.new()
+        if prune {
+            let mut seen_rows = heap.len(best.scores)
+            for i in from .. next {
+                let plan = view plans[ranked[i].plan]
+                let lineal = view lineals[plan.lineage]
+                let cluster = ranked[i].cluster
+                let filled: u64 = int.widen(plan.fills[cluster])
+                let before_last = (filled - 1) / BATCH * BATCH
+                if seen_rows + before_last >= r {
+                    if let Some(lid) = lineal.id {
+                        let key: (u32, u32) = (lid, int.narrow(cluster))
+                        let mut pos = list.len(rot_keys)
+                        for j in 0u64 .. list.len(rot_keys) {
+                            if rot_keys[j] == key {
+                                pos = j
+                                break
+                            }
+                        }
+                        if pos == list.len(rot_keys) {
+                            list.push(mut rot_keys, key)
+                        }
+                        list.push(mut rot_slot, Some(pos))
+                    } else {
+                        list.push(mut rot_slot, None)
+                    }
+                } else {
+                    list.push(mut rot_slot, None)
+                }
+                seen_rows += filled
+            }
+        }
+        let rotated_rows: List[Option[Bytes]] = if list.len(rot_keys) != 0 {
+            store.fetch_many(tx, v.tables.rotated, rot_keys) ?=> |e| Store(e)
+        } else {
+            list.new()
+        }
         let mut sections: List[Section] = list.new()
         let mut kept: List[Kept] = list.new()
         let mut lot = 0u64
@@ -705,24 +981,62 @@ fn search[K, V](
                 let worst = bar_of(best)
                 let full = option.is_some(worst)
                 if let (true, Some(score)) = (prune, worst) {
-                    bar = to_f64(score)
+                    bar = float.from_int(score)
                     if let None = probe {
                         if list.len(rotated_q) == 0 {
-                            rotated_q = rotate(
-                                rotation_signs(v.padded),
-                                v.padded,
-                                widened(q, v.padded),
-                            )
+                            rotated_q = rotate_once_half(q, v.padded)
+                            list.fill(mut residual, v.padded, 0i32)
+                            list.fill(mut luts, v.padded * 4, 0u8)
                         }
-                        let rotated_c = rotated_centroid(tx, v, lineal.id, cluster) ?=> |e| Store(e)
-                        probe = Some(probe_of(
-                            v.metric,
-                            q,
-                            code_at(lineal.trained.centroids, cluster, v.dims),
-                            rotated_q,
-                            rotated_c,
-                            v.padded,
-                        ))
+                        let c_score = lineal.scores[cluster]
+                        let d2 = match v.metric {
+                            L2 => 0 - c_score,
+                            Dot => {
+                                if let None = prepared_l2 {
+                                    prepared_l2 = Some(prepare(L2, q))
+                                }
+                                let Some(prep_l2) = view prepared_l2 else {
+                                    return Error(Store(MigrationFault))
+                                }
+                                0 -
+                                    score_prepared(
+                                        prep_l2,
+                                        code_at(lineal.trained.centroids, cluster, v.dims),
+                                    )
+                            },
+                        }
+                        let empty_rot: Bytes = list.new()
+                        let p_val = match rot_slot[i - from] {
+                            Some(pos) => match view rotated_rows[pos] {
+                                Some(
+                                    found_rot,
+                                ) if list.len(found_rot) == v.padded * 4
+                                    || list.len(found_rot)
+                                        == v.padded
+                                            * 8 => probe_of(
+                                    m,
+                                    c_score,
+                                    d2,
+                                    rotated_q,
+                                    found_rot,
+                                    v.padded,
+                                    mut residual,
+                                    mut luts,
+                                ),
+                                _ => return Error(Store(MigrationFault)),
+                            },
+                            None => probe_of(
+                                m,
+                                c_score,
+                                d2,
+                                rotated_q,
+                                empty_rot,
+                                v.padded,
+                                mut residual,
+                                mut luts,
+                            ),
+                        }
+                        probe = Some(p_val)
                     }
                 }
                 let raw = planes_at(planes, lot)?
@@ -730,58 +1044,198 @@ fn search[K, V](
                 if !whole_planes(raw, v.padded, count) {
                     return Error(Store(MigrationFault))
                 }
-                if let Some(p) = view probe {
-                    scan_block(raw, p.luts, pairs, mut sums)
+                if option.is_some(probe) {
+                    scan_block(raw, luts, pairs, mut sums)
                 }
                 let factors = pairs * BATCH
                 let mut last = BATCH
-                for slot in 0u64 .. count {
-                    let mut bound = UNBOUNDED
-                    if let Some(p) = view probe {
-                        let sum: u16 = list.word_le(sums, (slot % 2) * 32 + slot / 2 * 2)
-                        let pop: u32 = list.word_le(raw, factors + count * 24 + slot * 4)
-                        let turned = 2.0 * p.lo * to_f64(int.widen(pop))
-                            + 2.0 * p.delta * to_f64(int.widen(sum)) -
-                            p.total
-                        let base = f64_at(raw, factors + slot * 8)
-                        let f = f64_at(raw, factors + (count + slot) * 8)
-                        let g = f64_at(raw, factors + (2 * count + slot) * 8)
-                        bound = p.centre + base + m * (f * turned + g * p.norm)
-                        if float.lt(bound, bar) {
-                            continue
-                        }
-                    }
-                    if let Only(_) = filter {
-                        if !allowed_bytes(v, filter, slot_key(raw, v.padded, count, slot))? {
-                            continue
-                        }
-                    }
-                    let part = slot / slots
-                    if part != last {
-                        last = part
-                        list.push(
-                            mut sections,
-                            Section(
-                                lot: lot,
-                                part: part,
-                                from: list.len(kept),
-                                count: 0,
-                                high: bound,
+                if let Some(p) = view probe {
+                    let f_at = factors + count * 8
+                    let g_at = factors + count * 16
+                    let pop_at = factors + count * 24
+                    let v_lo2: Simd[f64, 4] = simd.splat(p.lo2)
+                    let v_delta2: Simd[f64, 4] = simd.splat(p.delta2)
+                    let v_total: Simd[f64, 4] = simd.splat(p.total)
+                    let v_centre: Simd[f64, 4] = simd.splat(p.centre)
+                    let v_norm: Simd[f64, 4] = simd.splat(p.norm)
+                    let v_bar: Simd[f64, 4] = simd.splat(bar)
+                    let mut b_lanes: Inline[f64, 4] = [0.0, 0.0, 0.0, 0.0]
+                    let mut slot = 0u64
+                    while slot + 4 <= count {
+                        let se: u32 = list.word_le(sums, slot)
+                        let so: u32 = list.word_le(sums, 32 + slot)
+                        let sum_u: Simd[
+                            u32,
+                            4,
+                        ] = simd.from([se & 65535, so & 65535, se >> 16, so >> 16])
+                        let sum_f32: Simd[f32, 4] = simd.from_int(sum_u)
+                        let sum_f: Simd[f64, 4] = simd.widen(sum_f32)
+                        let pop_u: Simd[
+                            u32,
+                            4,
+                        ] = simd.cast((list.lanes(raw, pop_at + slot * 4) : Simd[u8, 16]))
+                        let pop_f32: Simd[f32, 4] = simd.from_int(pop_u)
+                        let pop_f: Simd[f64, 4] = simd.widen(pop_f32)
+                        let base4: Simd[
+                            f64,
+                            4,
+                        ] = simd.from_bits(
+                            (
+                                simd.cast(
+                                    (list.lanes(raw, factors + slot * 8) : Simd[u8, 32]),
+                                ) : Simd[u64, 4]
                             ),
                         )
+                        let f4: Simd[
+                            f64,
+                            4,
+                        ] = simd.from_bits(
+                            (
+                                simd.cast(
+                                    (list.lanes(raw, f_at + slot * 8) : Simd[u8, 32]),
+                                ) : Simd[u64, 4]
+                            ),
+                        )
+                        let g4: Simd[
+                            f64,
+                            4,
+                        ] = simd.from_bits(
+                            (
+                                simd.cast(
+                                    (list.lanes(raw, g_at + slot * 8) : Simd[u8, 32]),
+                                ) : Simd[u64, 4]
+                            ),
+                        )
+                        let turned4 = simd.sub(
+                            simd.add(simd.mul(v_lo2, pop_f), simd.mul(v_delta2, sum_f)),
+                            v_total,
+                        )
+                        let bound4 = simd.add(
+                            simd.add(simd.add(v_centre, base4), simd.mul(f4, turned4)),
+                            simd.mul(g4, v_norm),
+                        )
+                        if simd.any(simd.ge(bound4, v_bar)) {
+                            inline.set_lanes(mut b_lanes, 0, bound4)
+                            for k in 0u64 .. 4 {
+                                let bound = b_lanes[k]
+                                if float.lt(bound, bar) {
+                                    continue
+                                }
+                                let sl = slot + k
+                                if let Only(_) = filter {
+                                    if !allowed_bytes(
+                                        v,
+                                        filter,
+                                        slot_key(raw, v.padded, count, sl),
+                                    )? {
+                                        continue
+                                    }
+                                }
+                                let part = sl / slots
+                                if part != last {
+                                    last = part
+                                    list.push(
+                                        mut sections,
+                                        Section(
+                                            lot: lot,
+                                            part: part,
+                                            from: list.len(kept),
+                                            count: 0,
+                                            high: bound,
+                                        ),
+                                    )
+                                }
+                                let s = list.len(sections) - 1
+                                sections[s].count = sections[s].count + 1
+                                if float.lt(sections[s].high, bound) {
+                                    sections[s].high = bound
+                                }
+                                list.push(mut kept, Kept(slot: sl, bound: bound))
+                            }
+                        }
+                        slot += 4
                     }
-                    let s = list.len(sections) - 1
-                    sections[s].count = sections[s].count + 1
-                    if float.lt(sections[s].high, bound) {
-                        sections[s].high = bound
+                    while slot < count {
+                        let sum: u16 = list.word_le(sums, (slot % 2) * 32 + slot / 2 * 2)
+                        let pop: u32 = list.word_le(raw, pop_at + slot * 4)
+                        let popi: i64 = int.widen(pop)
+                        let sumi: i64 = int.widen(sum)
+                        let popf: f64 = float.from_int(popi)
+                        let sumf: f64 = float.from_int(sumi)
+                        let turned = p.lo2 * popf + p.delta2 * sumf - p.total
+                        let base = float.from_bits64(list.word_le(raw, factors + slot * 8))
+                        let f = float.from_bits64(list.word_le(raw, f_at + slot * 8))
+                        let g = float.from_bits64(list.word_le(raw, g_at + slot * 8))
+                        let bound = p.centre + base + f * turned + g * p.norm
+                        if !float.lt(bound, bar) {
+                            let ok = match filter {
+                                Every => true,
+                                Only(
+                                    _,
+                                ) => allowed_bytes(
+                                    v,
+                                    filter,
+                                    slot_key(raw, v.padded, count, slot),
+                                )?,
+                            }
+                            if ok {
+                                let part = slot / slots
+                                if part != last {
+                                    last = part
+                                    list.push(
+                                        mut sections,
+                                        Section(
+                                            lot: lot,
+                                            part: part,
+                                            from: list.len(kept),
+                                            count: 0,
+                                            high: bound,
+                                        ),
+                                    )
+                                }
+                                let s = list.len(sections) - 1
+                                sections[s].count = sections[s].count + 1
+                                if float.lt(sections[s].high, bound) {
+                                    sections[s].high = bound
+                                }
+                                list.push(mut kept, Kept(slot: slot, bound: bound))
+                            }
+                        }
+                        slot += 1
                     }
-                    list.push(mut kept, Kept(slot: slot, bound: bound))
+                } else {
+                    for slot in 0u64 .. count {
+                        if let Only(_) = filter {
+                            if !allowed_bytes(v, filter, slot_key(raw, v.padded, count, slot))? {
+                                continue
+                            }
+                        }
+                        let part = slot / slots
+                        if part != last {
+                            last = part
+                            list.push(
+                                mut sections,
+                                Section(
+                                    lot: lot,
+                                    part: part,
+                                    from: list.len(kept),
+                                    count: 0,
+                                    high: UNBOUNDED,
+                                ),
+                            )
+                        }
+                        let s = list.len(sections) - 1
+                        sections[s].count = sections[s].count + 1
+                        list.push(mut kept, Kept(slot: slot, bound: UNBOUNDED))
+                    }
                 }
                 lot += 1
                 // With no list to prune against, score as soon as the kept
                 // rows can fill one. Past that, once enough of them wait.
                 let due = if full {
                     !pick && list.len(kept) >= hold
+                } else if all_admit {
+                    heap.len(best.scores) + list.len(kept) >= r
                 } else {
                     lot == end || heap.len(best.scores) + list.len(kept) >= r
                 }
@@ -822,11 +1276,11 @@ fn search[K, V](
                     hold *= 4
                 }
             }
-            if found || !prune || option.is_some(bar_of(best)) {
+            if found || all_admit || !prune || option.is_some(bar_of(best)) {
                 counted += 1
             }
         }
-        if prune && pick {
+        if prune && pick && option.is_some(bar_of(best)) {
             score_best(
                 tx,
                 v,

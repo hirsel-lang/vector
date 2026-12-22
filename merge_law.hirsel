@@ -164,3 +164,47 @@ pub fn ivf_lineage_audit[K, V](
     }
     clone(seen.value)
 }
+
+// `scan_block` against its definition, over blocks of every length the
+// padding allows up to its largest, 512 bytes a vector.
+pub fn check_scan_sums() {
+    let mut state = 0x5ca9u64
+    for full in [false, true] {
+        let mut pairs = 1u64
+        while pairs <= MAX_PADDED / 8 {
+            let mut signs: Bytes = list.new()
+            let mut luts: Bytes = list.new()
+            for _ in 0u64 .. pairs * BATCH {
+                state = store.splitmix64(state)
+                list.push(mut signs, int.truncate(state))
+                list.push(
+                    mut luts,
+                    if full {
+                        60
+                    } else {
+                        int.narrow((state >> 8) % 61)
+                    },
+                )
+            }
+            let mut sums: Bytes = list.new()
+            list.fill(mut sums, 2 * BATCH, 0u8)
+            scan_block(signs, luts, pairs, mut sums)
+            for v in 0u64 .. BATCH {
+                let mut want = 0u64
+                for p in 0u64 .. pairs {
+                    let byte: u64 = int.widen(signs[p * BATCH + v])
+                    let low: u64 = int.widen(luts[p * BATCH + byte % 16])
+                    let high: u64 = int.widen(luts[p * BATCH + 16 + byte / 16])
+                    want += low + high
+                }
+                let sum: u16 = list.word_le(sums, (v % 2) * 32 + v / 2 * 2)
+                if int.widen(sum) != want || full && want != pairs * 120 {
+                    fail(
+                        "a block of \(pairs) sign bytes a vector sums vector \(v) to \(sum), not \(want)",
+                    )
+                }
+            }
+            pairs *= 2
+        }
+    }
+}

@@ -35,10 +35,11 @@ jobs:
         hirsel.ai/vector@1/tests/ivf_power_cut
         hirsel.ai/vector@1/tests/ivf_recall
         hirsel.ai/vector@1/tests/ivf_refine_reads
+        hirsel.ai/vector@1/tests/ivf_scan_sums
         hirsel.ai/vector@1/tests/ivf_setup_walks
         hirsel.ai/vector@1/tests/ivf_setups
         hirsel.ai/vector@1/tests/ivf_shapes
         hirsel.ai/vector@1/tests/ivf_tiered_blocks
         hirsel.ai/vector@1/tests/ivf_tiered_source
         hirsel.ai/vector@1/tests/prefilter
-      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 20}'
+      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 21}'

@@ -559,7 +559,8 @@ fn search[K, V](
     let pairs = v.padded / 8
     let slots = section_slots(v.dims)
     let mut rotated_q: List[i64] = list.new()
-    let mut lanes: List[u16] = list.with_capacity(BATCH)
+    let mut sums: Bytes = list.new()
+    list.fill(mut sums, 2 * BATCH, 0u8)
     let m = match v.metric {
         Dot => 1.0f64,
         L2 => 2.0f64,
@@ -629,17 +630,16 @@ fn search[K, V](
                     return Error(Store(MigrationFault))
                 }
                 if let Some(p) = view probe {
-                    list.clear(mut lanes)
-                    scan_block(raw, p.luts, pairs, mut lanes)
+                    scan_block(raw, p.luts, pairs, mut sums)
                 }
                 let factors = pairs * BATCH
                 let mut last = BATCH
                 for slot in 0u64 .. count {
                     if let Some(p) = view probe {
-                        let sum: i64 = int.widen(lanes[(slot % 2) * 16 + slot / 2])
+                        let sum: u16 = list.word_le(sums, (slot % 2) * 32 + slot / 2 * 2)
                         let pop: u32 = list.word_le(raw, factors + count * 24 + slot * 4)
                         let turned = 2.0 * p.lo * to_f64(int.widen(pop))
-                            + 2.0 * p.delta * to_f64(sum) -
+                            + 2.0 * p.delta * to_f64(int.widen(sum)) -
                             p.total
                         let base = f64_at(raw, factors + slot * 8)
                         let f = f64_at(raw, factors + (count + slot) * 8)

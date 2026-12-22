@@ -471,3 +471,12 @@ fn ivf_power_cut(clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] w
     }
     Ok(())
 }
+
+/// bug: a sum of table entries that overflows its byte or its 16 bits, or
+/// lands on another vector, moves a bound and drops a row recall may not miss.
+/// oracle: the scan's definition, one table entry at a time, and 120 a sign
+/// byte when every entry is the largest, 60.
+@test
+fn ivf_scan_sums() {
+    vector.check_scan_sums()
+}

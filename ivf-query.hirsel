@@ -338,13 +338,25 @@ type Lot {
     count: u64
 }
 
-// A slot whose code a query scores: its block's position among the blocks
-// read, its slot there, and its section's position among the wanted ones.
+// A slot whose code a query may score, and the most its score can be.
 type Kept {
-    lot: u64,
     slot: u64,
-    section: u64
+    bound: f64
 }
+
+// The kept slots of one code section: its block's position among the blocks
+// read, its position there, its slots' first position among the kept and their
+// number, and the highest of their bounds.
+type Section {
+    lot: u64,
+    part: u64,
+    from: u64,
+    count: u64,
+    high: f64
+}
+
+// Above every score.
+const UNBOUNDED: f64 = 1.0e300
 
 fn planes_at(planes: List[Option[Bytes]], i: u64) -> Result[View[Bytes], Error] in planes {
     match view planes[i] {
@@ -353,9 +365,9 @@ fn planes_at(planes: List[Option[Bytes]], i: u64) -> Result[View[Bytes], Error] 
     }
 }
 
-// Scores the kept slots exactly from their codes, whose sections one
-// fetch_many reads, and admits each that no newer row of its key masks.
-// Empties both lists and returns whether it admitted a row.
+// Scores the kept slots of `sections`, whose codes one fetch_many reads,
+// exactly, but for those whose bound is below the bar, and admits each that no
+// newer row of its key masks. Returns whether it admitted a row.
 fn score_kept[K, V](
     tx: store.Tx,
     v: Ivf[K, V],
@@ -363,46 +375,130 @@ fn score_kept[K, V](
     ids: List[u32],
     changed: List[Bytes],
     planes: List[Option[Bytes]],
+    keys: List[PlanesKey],
     lots: List[Lot],
-    mut sections: List[CodesKey],
-    mut kept: List[Kept],
+    kept: List[Kept],
+    sections: List[Section],
     mut best: Best,
 ) -> Result[bool, Error] {
-    if list.len(kept) == 0 {
+    if list.len(sections) == 0 {
         return Ok(false)
     }
     let slots = section_slots(v.dims)
-    let codes = store.fetch_many(tx, v.tables.codes, sections) ?=> |e| Store(e)
+    let mut wanted: List[CodesKey] = list.with_capacity(list.len(sections))
+    for s in sections {
+        let (generation, cluster, blk) = keys[s.lot]
+        list.push(mut wanted, (generation, cluster, blk, int.narrow(s.part)))
+    }
+    let codes = store.fetch_many(tx, v.tables.codes, wanted) ?=> |e| Store(e)
     let mut admitted = false
-    for c in kept {
-        let within = c.slot % slots
-        let Some(section) = view codes[c.section] else {
+    for i in 0u64 .. list.len(sections) {
+        let s = view sections[i]
+        let Some(section) = view codes[i] else {
             return Error(Store(MigrationFault))
         }
-        if list.len(section) < (within + 1) * v.dims {
-            return Error(Store(MigrationFault))
-        }
-        let near = score_prepared(q, code_at(section, within, v.dims))
-        let bar = bar_of(best)
-        if let Some(worst) = bar {
-            if near < worst {
+        let lot = view lots[s.lot]
+        for j in s.from .. s.from + s.count {
+            let c = view kept[j]
+            let bar = bar_of(best)
+            if let Some(worst) = bar {
+                if float.lt(c.bound, to_f64(worst)) {
+                    continue
+                }
+            }
+            let within = c.slot % slots
+            if list.len(section) < (within + 1) * v.dims {
+                return Error(Store(MigrationFault))
+            }
+            let near = score_prepared(q, code_at(section, within, v.dims))
+            if let Some(worst) = bar {
+                if near < worst {
+                    continue
+                }
+            }
+            let key = slot_key(planes_at(planes, s.lot)?, v.padded, lot.count, c.slot)
+            // A tie with the bar changes nothing unless the row is one of the k best.
+            if bar == Some(near) && !enters(best, near, key)
+                || holds(changed, key)
+                || (shadowed(tx, v, ids, lot.at, key) ?=> |e| Store(e)) {
                 continue
             }
+            admitted = true
+            admit(mut best, near, key)
         }
-        let lot = view lots[c.lot]
-        let key = slot_key(planes_at(planes, c.lot)?, v.padded, lot.count, c.slot)
-        // A tie with the bar changes nothing unless the row is one of the k best.
-        if bar == Some(near) && !enters(best, near, key)
-            || holds(changed, key)
-            || (shadowed(tx, v, ids, lot.at, key) ?=> |e| Store(e)) {
-            continue
-        }
-        admitted = true
-        admit(mut best, near, key)
     }
-    list.clear(mut sections)
-    list.clear(mut kept)
     Ok(admitted)
+}
+
+// Steps between the bar and the highest bound, by which score_best picks a
+// round's sections.
+const STEPS: u64 = 64
+
+fn step_of(high: f64, bar: f64, scale: f64) -> u64 {
+    float.to_bits64((high - bar) * scale + 4503599627370496.0) & (STEPS - 1)
+}
+
+// Scores the kept slots whose bound reaches the bar, the sections of the
+// highest bounds first: rounds of at least r, 4r, 16r, ... slots, each against
+// the bar the rounds before it left. The list holds r rows already.
+fn score_best[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    q: Prepared,
+    ids: List[u32],
+    changed: List[Bytes],
+    planes: List[Option[Bytes]],
+    keys: List[PlanesKey],
+    lots: List[Lot],
+    kept: List[Kept],
+    take sections: List[Section],
+    mut best: Best,
+) -> Result[(), Error] {
+    let mut waiting = take sections
+    let mut wanted = best.r
+    while let (Some(worst), true) = (bar_of(best), list.len(waiting) != 0) {
+        let bar = to_f64(worst)
+        let mut high = bar
+        for s in waiting {
+            if float.lt(high, s.high) {
+                high = s.high
+            }
+        }
+        let scale = if float.lt(bar, high) {
+            to_f64(int.narrow(STEPS - 1)) / (high - bar)
+        } else {
+            0.0f64
+        }
+        let mut counts: List[u64] = list.new()
+        list.fill(mut counts, STEPS, 0u64)
+        for s in waiting {
+            if !float.lt(s.high, bar) {
+                let step = step_of(s.high, bar, scale)
+                counts[step] = counts[step] + s.count
+            }
+        }
+        let mut from = STEPS - 1
+        let mut taken = counts[from]
+        while from > 0 && taken < wanted {
+            from -= 1
+            taken += counts[from]
+        }
+        let mut round: List[Section] = list.new()
+        let mut rest: List[Section] = list.new()
+        for s in waiting {
+            if !float.lt(s.high, bar) {
+                if step_of(s.high, bar, scale) >= from {
+                    list.push(mut round, clone(s))
+                } else {
+                    list.push(mut rest, clone(s))
+                }
+            }
+        }
+        let _ = score_kept(tx, v, q, ids, changed, planes, keys, lots, kept, round, mut best)?
+        waiting = take rest
+        wanted *= 4
+    }
+    Ok(())
 }
 
 // The `k` rows nearest `q` among the rows `tx` sees, nearest first, with
@@ -571,6 +667,11 @@ fn search[K, V](
     // unmasked row, or is read against a full list. Past the budget, probe
     // outward only while fewer than k allowed rows are found.
     let mut counted = 0u64
+    // Bounded rows wait for this many, so one read serves several clusters and
+    // the best of them raise the bar first. Where a section holds a whole
+    // block, nearly all are read in any order, so picking gains nothing.
+    let mut hold = 4 * r
+    let pick = section_slots(v.dims) != BATCH
     while next < list.len(ranked) && (counted < wide || list.len(best.top) < k) {
         // The planes of every cluster the budget is certain to reach, in
         // one read.
@@ -589,7 +690,7 @@ fn search[K, V](
             next += 1
         }
         let planes = store.fetch_many(tx, v.tables.planes, keys) ?=> |e| Store(e)
-        let mut sections: List[CodesKey] = list.new()
+        let mut sections: List[Section] = list.new()
         let mut kept: List[Kept] = list.new()
         let mut lot = 0u64
         for i in from .. next {
@@ -635,6 +736,7 @@ fn search[K, V](
                 let factors = pairs * BATCH
                 let mut last = BATCH
                 for slot in 0u64 .. count {
+                    let mut bound = UNBOUNDED
                     if let Some(p) = view probe {
                         let sum: u16 = list.word_le(sums, (slot % 2) * 32 + slot / 2 * 2)
                         let pop: u32 = list.word_le(raw, factors + count * 24 + slot * 4)
@@ -644,7 +746,8 @@ fn search[K, V](
                         let base = f64_at(raw, factors + slot * 8)
                         let f = f64_at(raw, factors + (count + slot) * 8)
                         let g = f64_at(raw, factors + (2 * count + slot) * 8)
-                        if float.lt(p.centre + base + m * (f * turned + g * p.norm), bar) {
+                        bound = p.centre + base + m * (f * turned + g * p.norm)
+                        if float.lt(bound, bar) {
                             continue
                         }
                     }
@@ -656,15 +759,33 @@ fn search[K, V](
                     let part = slot / slots
                     if part != last {
                         last = part
-                        let (generation, c, blk) = keys[lot]
-                        list.push(mut sections, (generation, c, blk, int.narrow(part)))
+                        list.push(
+                            mut sections,
+                            Section(
+                                lot: lot,
+                                part: part,
+                                from: list.len(kept),
+                                count: 0,
+                                high: bound,
+                            ),
+                        )
                     }
-                    list.push(mut kept, Kept(lot: lot, slot: slot, section: list.len(sections) - 1))
+                    let s = list.len(sections) - 1
+                    sections[s].count = sections[s].count + 1
+                    if float.lt(sections[s].high, bound) {
+                        sections[s].high = bound
+                    }
+                    list.push(mut kept, Kept(slot: slot, bound: bound))
                 }
                 lot += 1
                 // With no list to prune against, score as soon as the kept
-                // rows can fill one.
-                if prune && (lot == end || !full && heap.len(best.scores) + list.len(kept) >= r) {
+                // rows can fill one. Past that, once enough of them wait.
+                let due = if full {
+                    !pick && list.len(kept) >= hold
+                } else {
+                    lot == end || heap.len(best.scores) + list.len(kept) >= r
+                }
+                if prune && due {
                     if score_kept(
                         tx,
                         v,
@@ -672,31 +793,68 @@ fn search[K, V](
                         ids,
                         changed,
                         planes,
+                        keys,
                         lots,
-                        mut sections,
-                        mut kept,
+                        kept,
+                        sections,
                         mut best,
                     )? {
                         found = true
                     }
+                    list.clear(mut sections)
+                    list.clear(mut kept)
+                } else if prune && full && list.len(kept) >= hold {
+                    score_best(
+                        tx,
+                        v,
+                        prepared,
+                        ids,
+                        changed,
+                        planes,
+                        keys,
+                        lots,
+                        kept,
+                        take sections,
+                        mut best,
+                    )?
+                    sections = list.new()
+                    list.clear(mut kept)
+                    hold *= 4
                 }
             }
             if found || !prune || option.is_some(bar_of(best)) {
                 counted += 1
             }
         }
-        let _ = score_kept(
-            tx,
-            v,
-            prepared,
-            ids,
-            changed,
-            planes,
-            lots,
-            mut sections,
-            mut kept,
-            mut best,
-        )?
+        if prune && pick {
+            score_best(
+                tx,
+                v,
+                prepared,
+                ids,
+                changed,
+                planes,
+                keys,
+                lots,
+                kept,
+                take sections,
+                mut best,
+            )?
+        } else {
+            let _ = score_kept(
+                tx,
+                v,
+                prepared,
+                ids,
+                changed,
+                planes,
+                keys,
+                lots,
+                kept,
+                sections,
+                mut best,
+            )?
+        }
     }
     hits_of(v, best.top)
 }

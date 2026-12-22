@@ -266,10 +266,17 @@ increasing primary key order. The query:
    over each block's sign plane, 32 vectors at a time. A row whose 1-bit
    estimate plus RaBitQ's error bound (ε0 = 1.9) is below the worst score
    held is skipped.
-5. Fetches the code sections of the rows left in a cluster with one
+5. Lets the rows left wait until there are `40 · k` of them or the read of
+   step 3 ends, across clusters, then fetches their code sections with
    `store.fetch_many` and scores them exactly. A row that beats the list is
    admitted unless the tail or a newer generation holds its key. A block
    whose rows are all skipped or filtered reads no section.
+
+   A section is 4,096 bytes. Where it holds less than a whole block (over 128
+   dimensions), the sections with the highest bounds go first, in rounds of at
+   least `10 · k`, `40 · k`, `160 · k`, … rows, and each round drops the rows
+   that can no longer reach the worst score held. The number of waiting rows
+   that starts a scoring grows by four each time.
 
 The scores are exact, so nothing is reranked, and a query of a published
 image does not read the source.
@@ -315,7 +322,7 @@ your own with `query_ivf_exact` before choosing `probes`.
 
 When tables are tiered, each batch of cold pages is one more attempt of the
 query. With only the index's tables cold, a query of 6,000 × 128 rows took 2
-attempts more at 1 probe, 6 at 4 and 18 at 16.
+attempts more at 1 probe, 4 at 4 and 6 at 16.
 
 A write commits the source row alone. The index changes when `store.tend`
 folds it, so its cost is `tend`'s, and one fold of many rows costs far less a

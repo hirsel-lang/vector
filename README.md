@@ -63,6 +63,13 @@ so a query copies no code. A hit is built only when it would
 enter the top `k`. The index is opened once, at the first row step. Older
 schema rows and malformed rows are decoded as before.
 
+A lent code is scored 16 elements at a time in exact integer arithmetic, and
+the elements past the last whole 16 one at a time, so a score never depends on
+which path computed it. Over 10,000 rows on x86-64 a query runs 6,200
+instructions a row at 128 dimensions and 9,100 at 768 (`hirsel build
+--release`). About 5,400 of them are Store's step to the row, whatever its
+length.
+
 Charges against the copying scan of `c1595a59` (its Vector loop over
 `store.next_entry`), by hand from MEM-24 and the MEM-30 reference count, one
 step per call and back edge (`d` is the code length; `u16_at` is 3 steps,
@@ -71,15 +78,18 @@ step per call and back edge (`d` is the code length; `u16_at` is 3 steps,
 `logical_key` (6) and `note_index_step` (8): 58. The new one is
 `next_i8_entry`, `step_entry`, `cursor_read` (25), the key closure (8), the
 span (3), `entry_parts` and the visit: 43. Calls both paths make (key and
-primary decode, `row_value`) are left out. Neither delta is ever
-positive, and the refusal value and its order are unchanged in every class.
+primary decode, `row_value`) are left out. The first row is scored one
+element at a time and the query is then laid out once for the rows after it,
+so an empty index or `k == 0` pays nothing for it. The refusal value and its
+order are unchanged in every class.
 
 | Input | Bytes | Reference steps |
 | --- | --- | --- |
 | `Foreign`, `Stale`, `NotReady` or malformed index, any `k` | 0 | 0: the same calls run up to the same readiness check, before `list.len(q)` |
 | `k == 0` on a ready index | − the range open (bound copies and the outer cursor) | − the range open: no cursor is opened |
 | Empty index, `k > 0` | − the outer cursor and its bound copies | − the outer cursor's open and first step |
-| Current-schema row, `Every` or `Only` | − key copy, logical key, value copy, span key copy and its growth, `List[i8]` backing (`d` rounded to 8); the span keys are allocated at their exact size | Store frame 58 → 43 calls (45 when the leaf has a key prefix, + 2 on a leaf's first row), − the list decode's `d` element reads, pushes and back edges; + 9 for the lend check, + `d` byte widenings, + 1 top-`k` length read |
+| Current-schema row, `Every` or `Only` | − key copy, logical key, value copy, span key copy and its growth, `List[i8]` backing (`d` rounded to 8); the span keys are allocated at their exact size | Store frame 58 → 43 calls (45 when the leaf has a key prefix, + 2 on a leaf's first row), − the list decode's `d` element reads, pushes and back edges; + 9 for the lend check, + 1 top-`k` length read; the first row + `d` byte widenings, a later one at most 13 steps for each 16 elements in place of their 16 back edges and widenings |
+| The query's layout, once, after the first row | + 1 byte an element for `L2`, 2 for `Dot` | + at most 6 for each element, less than the first two rows save |
 | Row outside an `Only` filter | − the same, and no code is touched | − the same, and no code is touched |
 | Code of another length | as its row class | as its row class; the same `Dimensions` value at the same row |
 | Older schema or malformed row | − the cursor copies | Store frame 58 → 43 calls, + the lend check: 2 for a row under 6 bytes, 6 for an older schema, 9 for a bad count; at worst (bad count, key prefix, a leaf's first row) 58 → 56 |

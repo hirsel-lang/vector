@@ -315,8 +315,50 @@ fn four(a: i8, b: i8, c: i8, d: i8) -> List[i8] {
     take v
 }
 
+// Element i is one of the two extremes by the parity of i for shapes 0 to 3,
+// and a ramp over every i8 for shape 4.
+fn wide_code(dims: u64, shape: u64) -> List[i8] {
+    let mut c: List[i8] = list.with_capacity(dims)
+    for i in 0u64 .. dims {
+        let value: i8 = if shape == 4 {
+            int.truncate(i * 37)
+        } else if (shape >> (i % 2)) & 1 == 0 {
+            -128
+        } else {
+            127
+        }
+        list.push(mut c, value)
+    }
+    take c
+}
+
+// Every query shape over every row shape, against the model's ranking.
+fn wide_extremes(clock: Clock, random: Random, metric: vector.Metric, dims: u64) waits {
+    let (take opened, points, near) = open_points(clock, random, metric)
+    let mut db = take opened
+    let mut model: List[Option[List[i8]]] = list.new()
+    let mut steps: List[Step] = list.new()
+    for shape in 0u64 .. 5 {
+        list.push(mut steps, Put(shape, wide_code(dims, shape)))
+        list.push(mut model, Some(wide_code(dims, shape)))
+    }
+    let _ = run_query(mut db, points, near, take steps, wide_code(dims, 0), 0)
+    for shape in 0u64 .. 5 {
+        let q = wide_code(dims, shape)
+        let Ok(hits) = look_query(db, near, q, 5) else {
+            fail("vector extremes: a wide query failed")
+        }
+        if !exact(hits, model_ranking(metric, model, q), 5) {
+            fail("vector extremes: a wide score differs from widened arithmetic")
+        }
+    }
+    result.unwrap(store.close(take db))
+}
+
 /// bug: arithmetic that is not widened before it subtracts or multiplies
-/// overflows at 127 and -128, and a code of another length is scored.
+/// overflows at 127 and -128, a packet sum kept in 32 bits overflows past
+/// 132,096 elements of the greatest gap, a tail shorter than a packet is
+/// dropped, and a code of another length is scored.
 /// oracle: widened integer arithmetic over the hand-chosen i8 extremes and mismatched lengths.
 @test
 fn extremes(clock: Clock, random: Random) -> Result[(), ()] waits {
@@ -361,6 +403,13 @@ fn extremes(clock: Clock, random: Random) -> Result[(), ()] waits {
         _ => fail("vector extremes: the first row's length must refuse a three-element query"),
     }
     result.unwrap(store.close(take db))
+    let metrics: Inline[vector.Metric, 2] = [Dot, L2]
+    let widths: Inline[u64, 3] = [15, 47, 132160]
+    for metric in metrics {
+        for dims in widths {
+            wide_extremes(clock, random, metric, dims)
+        }
+    }
     Ok(())
 }
 

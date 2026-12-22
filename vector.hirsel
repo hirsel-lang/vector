@@ -84,25 +84,6 @@ pub fn score(metric: Metric, q: List[i8], code: List[i8]) -> i64 {
     total
 }
 
-// `score` over a code lent as its stored bytes, each a signed byte.
-fn score_lent(metric: Metric, q: List[i8], code: Bytes) -> i64 {
-    let mut total = 0i64
-    for i in 0u64 .. list.len(q) {
-        let a: i64 = int.widen(q[i])
-        let signed: i8 = int.truncate(code[i])
-        let c: i64 = int.widen(signed)
-        match metric {
-            Dot => {
-                total += a * c
-            },
-            L2 => {
-                total -= (a - c) * (a - c)
-            },
-        }
-    }
-    total
-}
-
 // Keeps the k best hits in rank order: score descending, then scan order.
 // A later entry ranks after an earlier one with the same score, so a full
 // list admits only a strictly better hit.
@@ -139,6 +120,7 @@ pub fn query[K, V](
         return Ok(take best)
     }
     let width = list.len(q)
+    let mut prepared: Option[Prepared] = None
     // Store lends each current-schema code from the page; a hit is copied out only when
     // it would enter the top k.
     while let Some(
@@ -158,7 +140,10 @@ pub fn query[K, V](
                         if actual != width {
                             return Error(Dimensions(width, actual))
                         }
-                        score_lent(v.metric, q, raw)
+                        match view prepared {
+                            Some(ready) => score_prepared(ready, raw),
+                            None => score_bytes(v.metric, q, raw, 0),
+                        }
                     },
                     Owned(owned) => {
                         let actual = list.len(owned)
@@ -179,6 +164,9 @@ pub fn query[K, V](
     ) {
         if let Some(take hit) = step? {
             keep(mut best, k, take hit)
+        }
+        if let None = view prepared {
+            prepared = Some(prepare(v.metric, q))
         }
     }
     Ok(take best)

@@ -21,6 +21,20 @@ jobs:
       tests: |
         . --grant Clock --grant Random --grant Tasks --grant Fs
       required: |
+        hirsel.ai/vector@1/tests/exact_charges
         hirsel.ai/vector@1/tests/exact_top_k
+        hirsel.ai/vector@1/tests/extremes
+        hirsel.ai/vector@1/tests/ivf_demoted_source
+        hirsel.ai/vector@1/tests/ivf_drift
+        hirsel.ai/vector@1/tests/ivf_equal_rows
+        hirsel.ai/vector@1/tests/ivf_global_budget
+        hirsel.ai/vector@1/tests/ivf_lineage_release
+        hirsel.ai/vector@1/tests/ivf_merge_page
+        hirsel.ai/vector@1/tests/ivf_power_cut
         hirsel.ai/vector@1/tests/ivf_recall
-      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 13}'
+        hirsel.ai/vector@1/tests/ivf_refine_reads
+        hirsel.ai/vector@1/tests/ivf_shapes
+        hirsel.ai/vector@1/tests/ivf_tiered_blocks
+        hirsel.ai/vector@1/tests/ivf_tiered_source
+        hirsel.ai/vector@1/tests/prefilter
+      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 16}'

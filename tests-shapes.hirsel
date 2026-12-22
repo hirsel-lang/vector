@@ -1,0 +1,372 @@
+// Form B at other sizes and dimensions, on degenerate rows, and after power
+// cuts. Brute force over the model gives every expected answer.
+fn shape_code(centre: u64, seed: u64, dims: u64) -> List[i8] {
+    let mut middle = 0x5eed0000u64 + centre
+    let mut noise = seed
+    let mut out: List[i8] = list.new()
+    for _ in 0u64 .. dims {
+        let base: u8 = int.narrow(draw(mut middle) % 161)
+        let moved: u8 = int.narrow(draw(mut noise) % 49)
+        let x: i64 = int.widen(base)
+        let y: i64 = int.widen(moved)
+        list.push(mut out, int.narrow(x + y - 104))
+    }
+    take out
+}
+
+type Case {
+    rows: u64,
+    dims: u64,
+    clusters: u32,
+    probes: u32,
+    least: u64,
+}
+
+// How many of `hits` score at least the exact k-th score, once each is a
+// distinct present row at its exact score in rank order.
+fn hits_found(
+    metric: vector.Metric,
+    model: Model,
+    q: List[i8],
+    hits: List[vector.Hit[u64]],
+    k: u64,
+    what: String,
+) -> u64 {
+    let ranking = model_ranking(metric, model, q)
+    if list.len(hits) != order.min(k, list.len(ranking)) {
+        fail("\(what): \(list.len(hits)) hits for \(k) wanted")
+    }
+    let mut found = 0u64
+    for i in 0u64 .. list.len(hits) {
+        let Some(c) = view model[hits[i].key] else {
+            fail("\(what): returned an absent row")
+        }
+        if hits[i].score != model_score(metric, q, c) {
+            fail("\(what): a score is not the row's exact score")
+        }
+        if i > 0
+            && (
+                hits[i - 1].score < hits[i].score
+                    || (hits[i - 1].score == hits[i].score && hits[i - 1].key >= hits[i].key)
+            ) {
+            fail("\(what): hits out of rank order")
+        }
+        if hits[i].score >= ranking[list.len(hits) - 1].1 {
+            found += 1
+        }
+    }
+    found
+}
+
+fn shape_recall(clock: Clock, random: Random, metric: vector.Metric, case: Case) waits {
+    let what = "\(case.rows) rows of \(case.dims), \(case.probes) of \(case.clusters) clusters"
+    let shape = vector.Shape(dims: case.dims, clusters: case.clusters, steps: 1099511627776u64)
+    let (
+        take opened,
+        points,
+        near,
+        far,
+    ) = open_far(clock, random, metric, code.describe(row_ordinal), shape)
+    let mut db = take opened
+    let centres: u64 = int.widen(case.clusters)
+    let mut model: Model = list.new()
+    let mut steps: List[Step] = list.new()
+    for r in 0u64 .. case.rows {
+        let c = shape_code(r % centres, r + 1, case.dims)
+        list.push(mut steps, Put(r, clone(c)))
+        list.push(mut model, Some(take c))
+        if list.len(steps) == 256 {
+            write_rows(mut db, points, far, replace(mut steps, list.new()))
+        }
+    }
+    write_rows(mut db, points, far, take steps)
+    let _ = settle(mut db, far)
+    let mut found = 0u64
+    for i in 0u64 .. 10 {
+        let q = shape_code(i % centres, 0x9e3779b9u64 * (i + 1), case.dims)
+        let scanned = hits_or_fail(look_query(db, near, q, 10))
+        if !exact(scanned, model_ranking(metric, model, q), 10) {
+            fail("\(what): the exact scan missed a true neighbour")
+        }
+        let hits = hits_or_fail(far_look(db, far, q, 10, case.probes))
+        found += hits_found(metric, model, q, hits, 10, what)
+    }
+    if found < case.least {
+        fail("\(what): recall@10 is \(found)% and must reach \(case.least)%")
+    }
+    result.unwrap(store.close(take db))
+}
+
+/// bug: an index that packs, scores or probes wrongly away from 32
+/// dimensions, such as in a code's last partial word, or with one cluster or
+/// a partly filled block, loses neighbours that one shape never shows.
+/// oracle: brute-force ranking over the model, which the exact scan must equal.
+@test
+fn ivf_shapes(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let cases: List[
+        Case,
+    ] = [
+        Case(rows: 700, dims: 1, clusters: 8, probes: 8, least: 95),
+        Case(rows: 700, dims: 7, clusters: 1, probes: 1, least: 95),
+        Case(rows: 1024, dims: 65, clusters: 16, probes: 4, least: 95),
+        Case(rows: 3000, dims: 128, clusters: 32, probes: 4, least: 95),
+        Case(rows: 512, dims: 768, clusters: 8, probes: 2, least: 95),
+    ]
+    let metrics: Inline[vector.Metric, 2] = [L2, Dot]
+    for metric in metrics {
+        for case in cases {
+            shape_recall(clock, random, metric, case)
+        }
+    }
+    Ok(())
+}
+
+/// bug: rows equal to their centroid, zero rows and queries, or clusters left
+/// empty by equal rows divide by a zero norm, prune an exact tie, or return
+/// too few hits.
+/// oracle: brute-force ranking, where equal scores rank by key.
+@test
+fn ivf_equal_rows(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let shape = vector.Shape(dims: 4, clusters: 8, steps: 1099511627776u64)
+    let zero = four(0, 0, 0, 0)
+    let one = four(3, -5, 127, -128)
+    let sets: List[
+        (List[i8], List[i8]),
+    ] = [(clone(zero), clone(zero)), (clone(one), clone(one)), (clone(zero), clone(one))]
+    let metrics: Inline[vector.Metric, 2] = [L2, Dot]
+    for metric in metrics {
+        for (even, odd) in sets {
+            let (
+                take opened,
+                points,
+                near,
+                far,
+            ) = open_far(clock, random, metric, code.describe(row_ordinal), shape)
+            let mut db = take opened
+            let mut model: Model = list.new()
+            let mut steps: List[Step] = list.new()
+            for r in 0u64 .. 300 {
+                let c = if r % 2 == 0 {
+                    clone(even)
+                } else {
+                    clone(odd)
+                }
+                list.push(mut steps, Put(r, clone(c)))
+                list.push(mut model, Some(take c))
+            }
+            write_rows(mut db, points, far, take steps)
+            let _ = settle(mut db, far)
+            for q in [clone(zero), clone(one), four(-1, 0, 0, 1)] {
+                let ranking = model_ranking(metric, model, q)
+                if !exact(hits_or_fail(look_query(db, near, q, 10)), ranking, 10) {
+                    fail("equal rows: the exact scan differs from the model")
+                }
+                if !exact(hits_or_fail(far_look(db, far, q, 300, 8)), ranking, 300) {
+                    fail("equal rows: the index over every cluster differs from the model")
+                }
+                let few = hits_or_fail(far_look(db, far, q, 10, 8))
+                if hits_found(metric, model, q, few, 10, "equal rows") != 10 {
+                    fail("equal rows: a tie at the best score was lost")
+                }
+                let one_probe = hits_or_fail(far_look(db, far, q, 10, 1))
+                let _ = hits_found(metric, model, q, one_probe, 10, "equal rows, one probe")
+            }
+            result.unwrap(store.close(take db))
+        }
+    }
+    Ok(())
+}
+
+type CutDisk: send {
+    image: std.sim.fs.Fs,
+    port: core.Served[DirOp],
+    clock: Clock,
+    gates: Receiver[std.sim.fs.ServeGate],
+    tap: Sender[std.sim.world.Receipt],
+    ops: Latest[std.sim.fs.GateCounts],
+}
+
+fn serve_cut_disk(take job: CutDisk) -> std.sim.fs.Fs waits {
+    let CutDisk(
+        image: take saved,
+        port: take port,
+        clock,
+        gates: take gates,
+        tap: take tap,
+        ops: take ops,
+    ) = take job
+    let mut image = take saved
+    let mut plan = std.sim.world.plan(0)
+    std.sim.fs.serve_tapped_gated(
+        mut image,
+        mut plan,
+        clock,
+        take port,
+        take tap,
+        take gates,
+        take ops,
+    )
+    take image
+}
+
+const CUT_ROWS: u64 = 192
+
+fn cut_shape() -> vector.Shape {
+    vector.Shape(dims: 8, clusters: 4, steps: 1099511627776u64)
+}
+
+fn cut_options() -> store.Opening {
+    store.writer_opening(Directory, 2147483648, store.default_settings())
+}
+
+fn cut_answers(db: store.Db, near: Near, far: Far, model: Model, what: String) waits {
+    for i in 0u64 .. 4 {
+        let q = shape_code(i, 0x9e3779b9u64 * (i + 1), 8)
+        let ranking = model_ranking(L2, model, q)
+        if !exact(hits_or_fail(look_query(db, near, q, CUT_ROWS)), ranking, CUT_ROWS) {
+            fail("\(what): the table lost or kept a row")
+        }
+        if !exact(hits_or_fail(far_look(db, far, q, CUT_ROWS, 4)), ranking, CUT_ROWS) {
+            fail("\(what): the index differs from the table")
+        }
+    }
+}
+
+fn put_durably(mut db: store.Db, points: Points, take steps: List[Step]) waits {
+    let ran = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(points), take steps),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            for step in input.1 {
+                match step {
+                    Put(key, c) => store.put(mut tx, input.0, key, clone(c))?,
+                    Delete(key) => {
+                        let _ = store.delete(mut tx, input.0, key)?
+                    },
+                }
+            }
+            Ok(())
+        },
+    ))
+    let Committed(take done) = take ran else {
+        fail("power cut: the rows did not commit")
+    }
+    result.unwrap(store.durable(mut db, done.ticket))
+}
+
+// Builds and rebuilds the index, stopping the disk before its write or
+// barrier number `stop`. Returns whether the build got that far.
+fn cut_once(clock: Clock, random: Random, tasks: Tasks, stop: u64, seed: u64) -> bool waits {
+    let what = "power cut before write \(stop), plan \(seed)"
+    let (directory, port) = provide.dir(bytes 262144)
+    let (
+        gate,
+        gates,
+    ): (Sender[std.sim.fs.ServeGate], Receiver[std.sim.fs.ServeGate]) = channel.new(4)
+    let (
+        tap,
+        _taps,
+    ): (Sender[std.sim.world.Receipt], Receiver[std.sim.world.Receipt]) = channel.new(1)
+    let ops = latest
+        .new(arc.new(std.sim.fs.GateCounts(all: 0, writes: 0, barriers: 0, sync_dirs: 0)))
+    let disk = task.spawn(
+        tasks,
+        bytes 33554432,
+        CutDisk(
+            image: std.sim.fs.new(),
+            port: take port,
+            clock: clock,
+            gates: take gates,
+            tap: take tap,
+            ops: latest.handle(ops),
+        ),
+        serve_cut_disk,
+    )
+    let ordinal = code.describe(row_ordinal)
+    let mut model: Model = list.new()
+    let mut first: List[Step] = list.new()
+    for r in 0u64 .. CUT_ROWS {
+        let c = shape_code(r % 4, r + 1, 8)
+        list.push(mut first, Put(r, clone(c)))
+        list.push(mut model, Some(take c))
+    }
+    let mut second: List[Step] = list.new()
+    for r in 0u64 .. CUT_ROWS / 2 {
+        if r % 3 == 0 {
+            list.push(mut second, Delete(r))
+            model[r] = None
+        } else {
+            let c = shape_code(r % 4, r + 1000, 8)
+            list.push(mut second, Put(r, clone(c)))
+            model[r] = Some(take c)
+        }
+    }
+    let mut db = result.unwrap(store.open(tasks, directory, clock, random, cut_options()))
+    let (points, take near, take far) = bind_far(mut db, Migrate, L2, ordinal, cut_shape())
+    put_durably(mut db, points, take first)
+    let _ = settle(mut db, far)
+    put_durably(mut db, points, take second)
+    let (fire, fired): (Sender[bool], Receiver[bool]) = channel.new(1)
+    result.unwrap(channel.send(gate, ArmStop(after: stop, scope: WriteOrBarrier, fired: take fire)))
+    // Fold the changed rows, merge the generations and publish the pages.
+    let mut failed = false
+    loop {
+        match store.tend(mut db, store.Limits(rows: 32, byte_limit: 1048576, postings: 512)) {
+            Ok(debt) if store.idle(debt) => break,
+            Ok(_) => {},
+            Error(_) => {
+                failed = true
+                break
+            },
+        }
+    }
+    if !failed {
+        failed = result.is_err(store.checkpoint(mut db))
+    }
+    drop(take near)
+    drop(take far)
+    let closed = store.close(take db)
+    failed = failed || result.is_err(closed)
+    drop(take directory)
+    drop(take gate)
+    let image = result.unwrap(std.sim.fs.power_cut(take disk, std.sim.world.plan(seed)))
+    let reached = option.is_some(std.sim.fs.stopped_at(image))
+    if failed && !reached {
+        fail("\(what): the build failed on a working disk")
+    }
+    let (after, server) = std.sim.fs.mount(tasks, clock, take image, 262144, bytes 33554432)
+    let mut reopened = result.unwrap(store.open(tasks, after, clock, random, cut_options()))
+    let (
+        _,
+        take near_after,
+        take far_after,
+    ) = bind_far(mut reopened, Open, L2, ordinal, cut_shape())
+    cut_answers(reopened, near_after, far_after, model, "\(what), reopened")
+    let _ = settle(mut reopened, far_after)
+    cut_answers(reopened, near_after, far_after, model, "\(what), rebuilt")
+    result.unwrap(store.close(take reopened))
+    drop(take near_after)
+    drop(take far_after)
+    drop(take after)
+    let _ = result.unwrap(task.join(take server))
+    reached
+}
+
+/// bug: an index generation, its row map or its cursor reaches the disk
+/// without the others, so a store that lost power while folding, merging or
+/// publishing reopens to an index that misses, repeats or revives rows.
+/// oracle: brute force over the committed rows, for the exact scan and for the
+/// index over every cluster, on reopening and after the build finishes.
+@test
+fn ivf_power_cut(clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let mut stop = 0u64
+    while cut_once(clock, random, tasks, stop, stop + 1) {
+        stop += 1
+    }
+    if stop < 4 {
+        fail("power cut: the build made only \(stop) writes")
+    }
+    Ok(())
+}

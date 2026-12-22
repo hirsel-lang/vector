@@ -346,3 +346,17 @@ budget stops with it, never with fewer probes than the plan chose.
   allowed rows at their exact scores, and recall@10 against form A's
   filtered list is at least 0.95 for each selectivity and kind. A filter
   with no bit set makes no Store read.
+- `ivf_shapes` (`tests-shapes.hirsel`) builds form B at 1, 7, 65, 128 and
+  768 dimensions, with 1 to 32 clusters and 512 to 3,000 rows, under both
+  metrics. The exact scan must equal a brute-force ranking, and recall@10 at
+  the probes each case names is at least 0.95.
+- `ivf_equal_rows` indexes 300 rows that are all zero, all one vector, or
+  half each. Over every cluster the full list is the brute-force ranking with
+  ties in key order, and one probe still returns ten hits.
+- `ivf_power_cut` stops a simulated disk before each write or barrier of a
+  fold, merge and checkpoint in turn, cuts its power, and reopens the store.
+  Both forms must then return every committed row and no other, before and
+  after the build finishes.
+
+Codes are `List[i8]` and scores are exact integers, so NaN and infinity cannot
+reach a query. No law covers them.

@@ -127,7 +127,75 @@ fn visible_embeddings(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Res
     )) else {
         fail("ingest did not commit")
     }
+    // Spread the rows over many leaves, then read each range on a fresh
+    // reopen. A miss in a later group used to rescore every earlier row.
+    for block in 0u64 .. 16 {
+        let Committed(
+            _,
+        ) = result
+            .unwrap(store.run(
+            mut db,
+            None,
+            (store.copy_env(t), block),
+            fn(mut tx, input) -> Result[(), store.Error] {
+                for j in 0u64 .. 128 {
+                    let key = 1000 + input.1 * 128 + j
+                    let stored = vector.Stored(
+                        source_revision: 1,
+                        embedding: example_embedding(float.from_int(key)),
+                    )
+                    store.put(mut tx, input.0, key, Source(revision: 1, stored: Some(take stored)))?
+                }
+                Ok(())
+            },
+        )) else {
+            fail("visible checkpoint rows did not commit")
+        }
+    }
+    let _ = result.unwrap(store.checkpoint(mut db))
     result.unwrap(store.close(take db))
+    for n in [512u64, 2048u64] {
+        let mut cold = result.unwrap(store.open(tasks, dir, clock, random, options))
+        let sources = bind_sources(mut cold, Open)
+        let mut keys: List[u64] = list.new()
+        for i in 0u64 .. n {
+            list.push(mut keys, 1000 + i)
+        }
+        let scored = cell.new(0u64)
+        let looked = result
+            .unwrap(store.look_scoped(
+            result.unwrap(store.reader(cold)),
+            store.snapshot(cold),
+            None,
+            scoped fn(tx: store.Tx) -> Result[List[vector.Neighbor[u64]], vector.EmbeddingError] {
+                vector.query_visible(
+                    tx,
+                    sources,
+                    keys,
+                    example_space(),
+                    example_embedding(1.0),
+                    1,
+                    scoped fn(_key: u64, row: Source) -> (u64, Option[vector.Stored]) {
+                        let _ = cell.replace(scored, cell.get(scored) + 1)
+                        (row.revision, clone(row.stored))
+                    },
+                )
+            },
+        ))
+        let Seen(done) = looked else {
+            fail("cold visible query stopped")
+        }
+        let Ok(hits) = view done.value else {
+            fail("cold visible query failed")
+        }
+        let best = 999 + n
+        if hits[0].key != best
+            || !float.eq(hits[0].score, float.from_int(best))
+            || cell.get(scored) != n {
+            fail("cold visible query scored \(cell.get(scored)) rows for \(n) keys")
+        }
+        result.unwrap(store.close(take cold))
+    }
     let mut after = result.unwrap(store.open(tasks, dir, clock, random, options))
     let opened = bind_sources(mut after, Open)
     let Committed(

@@ -24,6 +24,10 @@ The call deduplicates keys, fetches only those rows, and ranks current
 embeddings exactly by dot product or negative squared L2, then encoded
 key. It uses no shared centroids. The reader returns the current source
 revision and optional `Stored` value. Return `None` to narrow relevance.
+For more than 128 keys, the query reads successive groups of 128, 256,
+512 and so on before ranking. Each group is dropped before the next so
+a checkpoint miss can restart the read without repeating dot products.
+The scoring pass reads at most 128 rows at once.
 Missing keys and stale embeddings contribute no hit. A different space
 or an invalid vector refuses the query. Timing can vary with other rows.
 

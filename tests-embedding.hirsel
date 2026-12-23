@@ -50,7 +50,11 @@ fn visible(
     q: vector.Embedding,
 ) -> Result[List[vector.Neighbor[u64]], vector.EmbeddingError] {
     let mut keys: List[u64] = list.new()
-    for key in [8u64, 4u64, 3u64, 4u64, 1u64] {
+    list.push(mut keys, 8)
+    for key in 100u64 .. 228 {
+        list.push(mut keys, key)
+    }
+    for key in [4u64, 3u64, 8u64, 4u64, 1u64] {
         list.push(mut keys, key)
     }
     vector.query_visible(

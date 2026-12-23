@@ -109,45 +109,27 @@ pub fn query_visible[K, V](
     }
     let mut seen: std.set.Set[Bytes] = std.set.new()
     let mut ranked: List[(Bytes, Neighbor[K])] = list.new()
-    let mut distinct: List[K] = list.new()
-    let mut labels: List[Bytes] = list.new()
-    // A cold miss restarts the entire body. Resolve the paths as we
-    // deduplicate, dropping each group before the next. Doubling the width
-    // bounds the sum of replayed prefixes by a multiple of the input.
-    // A single scoring group already fetches all its keys before scoring.
-    let mut gather = list.len(keys) > 128
-    let mut start = 0u64
-    let mut width = 128u64
-    while start < list.len(keys) limit list.len(keys) {
-        let stop = order.min(start + width, list.len(keys))
-        let first = list.len(distinct)
-        for key in list.slice(keys, start, stop) {
+    // Resolve the cold paths together before a miss can discard any
+    // scoring. Real reads below still decide errors in input order.
+    if list.len(keys) > 128 {
+        if let Error(Missed) = store.prefetch_many(tx, table, keys) {
+            return Error(Store(Missed))
+        }
+    }
+    let mut at = 0u64
+    while at < list.len(keys) limit list.len(keys) {
+        let mut group: List[K] = list.new()
+        let mut labels: List[Bytes] = list.new()
+        let end = order.min(at + 128, list.len(keys))
+        for j in at .. end {
+            let key = view keys[j]
             let mut raw: Bytes = list.new()
             std.codec.encode_key(store.key_codec(table), mut raw, key)
             if std.set.insert(mut seen, clone(raw)) {
-                list.push(mut distinct, clone(key))
+                list.push(mut group, clone(key))
                 list.push(mut labels, take raw)
             }
         }
-        if gather && first < list.len(distinct) {
-            match store.fetch_many(tx, table, list.slice(distinct, first, list.len(distinct))) {
-                Error(Missed) => return Error(Store(Missed)),
-                // Let the ordered pass below decide the first row error.
-                Error(_) => {
-                    gather = false
-                },
-                Ok(_) => {},
-            }
-        }
-        start = stop
-        width *= 2
-    }
-    let n = list.len(distinct)
-    let mut at = 0u64
-    while at < n limit n {
-        let end = order.min(at + 128, n)
-        let group = list.slice(distinct, at, end)
-        let base = at
         at = end
         let batch = store.fetch_many(tx, table, group)
         if let Error(Missed) = batch {
@@ -192,10 +174,7 @@ pub fn query_visible[K, V](
             if !std.float.is_finite(total) {
                 return Error(NonFinite)
             }
-            list.push(
-                mut ranked,
-                (clone(labels[base + i]), Neighbor(key: clone(key), score: total)),
-            )
+            list.push(mut ranked, (clone(labels[i]), Neighbor(key: clone(key), score: total)))
         }
     }
     std.list.sort(mut ranked, nearer)

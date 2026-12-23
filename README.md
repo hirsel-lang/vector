@@ -472,6 +472,28 @@ filter, so it is the same for every run of a query on one snapshot. Every
 cluster probed costs steps; a query that would overrun the caller's step
 budget stops with it, never with fewer probes than the plan chose.
 
+## Seeded quality
+
+`quantized_quality` uses the 2,048 rows and 16 queries of `ivf_recall`
+with squared L2, 32 dimensions and four probes out of 16. A separate
+SplitMix64 stream starting at each seed plus 0xffaa adds offsets from
+−3/8 to 3/8 in steps of 1/8 before nearest-integer quantization.
+The independent baseline sorts all f64 distances, breaking ties by key.
+Recall@10 counts exact top-ten keys recovered. Binary nDCG@10 uses those
+same keys as relevant with discount 1/log₂(rank + 1). Both floors are 0.95.
+
+| Candidate | Reference | Hits | Recall@10 | nDCG@10 |
+| --- | --- | ---: | ---: | ---: |
+| Exact i8 | Exact f64 | 154/160 | 0.9625 | 0.975369 |
+| IVF i8 | Exact f64 | 154/160 | 0.9625 | 0.975369 |
+| IVF i8 | Exact i8 | 160/160 | 1 | 1 |
+
+Ingest writes eight batches of 256 rows. The coordinates occupy 32 bytes
+per i8 vector or 256 bytes per f64 vector, excluding keys, metadata and
+index overhead. Each exhaustive query compares 65,536 coordinates. The
+IVF law checks the four cluster reads in the Store read set. These are
+fixture results, with no latency or production recall guarantee.
+
 ## Laws
 
 - `exact_top_k` runs seeded histories of puts, overwrites with the same

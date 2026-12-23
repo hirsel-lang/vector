@@ -558,3 +558,132 @@ fn ivf_bounds() {
         vector.check_bounds(Dot, dims)
     }
 }
+
+// Add a seeded fraction of a quantization bin to every coordinate.
+// Nearest-integer quantization recovers the original i8 exactly.
+fn fractional(raw: List[i8], seed: u64) -> List[f64] {
+    let mut state = 0xffaau64 + seed
+    let mut values: List[f64] = list.new()
+    for x in raw {
+        let middle: f64 = float.from_int(x)
+        let offset: f64 = float.from_int(draw(mut state) % 7)
+        list.push(mut values, middle + (offset - 3.0) / 8.0)
+    }
+    take values
+}
+
+fn float_order(rows: List[List[f64]], query: List[f64]) -> List[u64] {
+    let mut distances: List[(f64, u64)] = list.new()
+    for id in 0u64 .. list.len(rows) {
+        let mut d = 0.0f64
+        for j in 0u64 .. list.len(query) {
+            let delta = rows[id][j] - query[j]
+            d += delta * delta
+        }
+        list.push(mut distances, (d, id))
+    }
+    std.list.sort(
+        mut distances,
+        scoped fn(a: (f64, u64), b: (f64, u64)) -> Order {
+            if float.lt(a.0, b.0) || (float.eq(a.0, b.0) && a.1 < b.1) {
+                Less
+            } else if a.1 == b.1 {
+                Equal
+            } else {
+                Greater
+            }
+        },
+    )
+    let mut top: List[u64] = list.new()
+    for i in 0u64 .. IVF_K {
+        list.push(mut top, distances[i].1)
+    }
+    take top
+}
+
+type Quality {
+    found: u64,
+    gain: f64
+}
+
+fn quality(mut total: Quality, expected: List[u64], hits: List[vector.Hit[u64]]) {
+    let mut ideal = 0.0f64
+    let mut gain = 0.0f64
+    for i in 0u64 .. IVF_K {
+        let rank: f64 = float.from_int(i + 2)
+        let weight = 1.0 / std.float.log2(rank)
+        ideal += weight
+        for id in expected {
+            if hits[i].key == id {
+                total.found += 1
+                gain += weight
+                break
+            }
+        }
+    }
+    total.gain += gain / ideal
+}
+
+/// bug: measuring IVF only against i8 hides quantization losses, and scoring
+/// ties by distance alone can accept a different set of neighbors.
+/// oracle: full f64 sort and exhaustive i8 scan. Binary relevance is membership
+/// in each oracle's top ten, key ascending on ties. Both floors are 0.95.
+@test
+fn quantized_quality(clock: Clock, random: Random) -> Result[(), ()] waits {
+    let (
+        take opened,
+        points,
+        near,
+        far,
+    ) = open_far(clock, random, L2, code.describe(row_ordinal), recall_shape())
+    let mut db = take opened
+    let mut floats: List[List[f64]] = list.new()
+    for batch in 0u64 .. IVF_ROWS / 256 {
+        let mut steps: List[Step] = list.new()
+        for id in batch * 256 .. batch * 256 + 256 {
+            let raw = near_centre(id % IVF_CENTRES, id + 1)
+            list.push(mut floats, fractional(raw, id + 1))
+            list.push(mut steps, Put(id, take raw))
+        }
+        write_rows(mut db, points, far, take steps)
+    }
+    let _ = settle(mut db, far)
+    let blocks = table_id(db, "far.blocks")
+    let mut quantized = Quality(found: 0, gain: 0.0)
+    let mut combined = Quality(found: 0, gain: 0.0)
+    let mut index = Quality(found: 0, gain: 0.0)
+    for i in 0u64 .. IVF_QUERIES {
+        let q = far_query(i)
+        let gold = float_order(floats, fractional(q, 0x9e3779b9u64 * (i + 1)))
+        let (a, b, probed) = probed_look(db, near, far, blocks, q, IVF_PROBES)
+        if probed != int.widen(IVF_PROBES) {
+            fail("unexpected probe count: \(probed)")
+        }
+        let mut exact_keys: List[u64] = list.new()
+        for hit in a {
+            list.push(mut exact_keys, hit.key)
+        }
+        quality(mut quantized, gold, a)
+        quality(mut combined, gold, b)
+        quality(mut index, exact_keys, b)
+    }
+    for result in [quantized, combined, index] {
+        recall_line(result.found)
+        if float.lt(result.gain, 0.95 * float.from_int(IVF_QUERIES)) {
+            fail("nDCG@10 below 0.95")
+        }
+    }
+    // Independent enumeration of the fractional grid loses ranks 10,
+    // 7 and 10, 9, 10 and 10 on queries 3, 4, 6, 13 and 14.
+    for measured in [quantized, combined] {
+        if measured.found != 154
+            || float.gt(float.abs(measured.gain / 16.0 - 0.9753686688531531), 0.000000001) {
+            fail("unexpected neighbors against f64")
+        }
+    }
+    if index.found != 160 || !float.eq(index.gain, 16.0) {
+        fail("index changed a quantized top ten")
+    }
+    result.unwrap(store.close(take db))
+    Ok(())
+}

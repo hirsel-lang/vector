@@ -26,6 +26,7 @@ jobs:
         hirsel.ai/vector@1/tests/exact_charges
         hirsel.ai/vector@1/tests/exact_top_k
         hirsel.ai/vector@1/tests/extremes
+        hirsel.ai/vector@1/tests/ivf_bounds
         hirsel.ai/vector@1/tests/ivf_code_change
         hirsel.ai/vector@1/tests/ivf_demoted_source
         hirsel.ai/vector@1/tests/ivf_drift
@@ -44,4 +45,4 @@ jobs:
         hirsel.ai/vector@1/tests/ivf_tiered_blocks
         hirsel.ai/vector@1/tests/ivf_tiered_source
         hirsel.ai/vector@1/tests/prefilter
-      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 21}'
+      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 22}'

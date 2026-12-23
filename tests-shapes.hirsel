@@ -129,16 +129,16 @@ type OldMeta: codec {
 
 type OldTables = (Points, store.Table[(u32, u32, u32), Bytes], Option[store.Table[u32, OldMeta]])
 
-// The tables of layout 3 or 5 that this layout does not have as they were.
+// The tables of layout 3, 5 or 6 that this layout does not have as they were.
 fn old_layout(mut d: store.Declare, layout: u32) -> Result[OldTables, store.Error] {
     let points = plain_points(mut d)?
     let _ = store.projection(mut d, "far")?
     let block_key: std.codec.Key[(u32, u32, u32)] = std.codec.key_of()
     let block: std.codec.Codec[Bytes] = std.codec.of()
-    let name = if layout == 3 {
-        "far.scan_blocks"
-    } else {
-        "far.planes"
+    let name = match layout {
+        3 => "far.scan_blocks",
+        5 => "far.planes",
+        _ => "far.runs",
     }
     let decl = store.declare_table_with(mut d, name, take block_key, take block)?
     let blocks = store.finish(mut d, take decl)?
@@ -172,7 +172,7 @@ fn new_layout(mut db: store.Db, mode: store.Mode) -> Result[(), vector.Error] wa
     Ok(())
 }
 
-/// bug: a Store that holds layout 3 or 5 is accepted, so its rows are served
+/// bug: a Store that holds layout 3, 5 or 6 is accepted, so its rows are served
 /// from an index that is empty or misread, or the refusal costs the source
 /// rows.
 /// oracle: the two errors Stores written by those releases gave.
@@ -180,6 +180,7 @@ fn new_layout(mut db: store.Db, mode: store.Mode) -> Result[(), vector.Error] wa
 fn ivf_old_layout(clock: Clock, random: Random) -> Result[(), ()] waits {
     refuses_layout(clock, random, 3)
     refuses_layout(clock, random, 5)
+    refuses_layout(clock, random, 6)
     Ok(())
 }
 
@@ -208,12 +209,13 @@ fn refuses_layout(clock: Clock, random: Random, layout: u32) waits {
         },
     ))
     match new_layout(mut db, Open) {
-        Error(Store(Missing("far.runs"))) => (),
+        Error(Store(Missing("far.blocks"))) => (),
         _ => fail("old layout: Open did not name the missing table"),
     }
     match new_layout(mut db, Migrate) {
         Error(Store(Schema(_))) if layout == 3 => (),
         Error(Store(Undeclared("far.planes"))) if layout == 5 => (),
+        Error(Store(Undeclared("far.runs"))) if layout == 6 => (),
         _ => fail("old layout: Migrate did not refuse it"),
     }
     let mut again = result.unwrap(store.declare(db, Open))
@@ -500,4 +502,16 @@ fn ivf_power_cut(clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] w
 @test
 fn ivf_scan_sums() {
     vector.check_scan_sums()
+}
+
+/// bug: a factor stored for another slot, or rounded the wrong way to f32,
+/// lowers a row's bound and drops a row the estimate keeps.
+/// oracle: RaBitQ's estimate and error bound (Gao & Long 2024), in f64 from
+/// each row's own rotated residual.
+@test
+fn ivf_bounds() {
+    for dims in [32u64, 100u64, 128u64, 768u64, 2048u64] {
+        vector.check_bounds(L2, dims)
+        vector.check_bounds(Dot, dims)
+    }
 }

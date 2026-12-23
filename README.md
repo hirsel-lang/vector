@@ -117,7 +117,7 @@ Call `vector.declare_ivf(mut d, source, name, metric, code, ordinal, shape)` aft
 trains `clusters` centroids, and every commit that folds rows is bounded at
 `steps`. `dims` of 0, `dims` above 4096 once padded to a power of two (at
 least 8), or 0 clusters are refused with `Shape(shape)`. The call declares
-a projection `name` (its tables are `name.runs`, `.codes`, `.places`,
+a projection `name` (its tables are `name.blocks`, `.codes`, `.places`,
 `.fills`, `.gens`, `.centroids` and `.rotated`) and registers its projector. The
 store's head steps it as `store.tend(mut db, limits)` quanta (STORE-SPEC §11.12a), and a
 program without a runner calls `tend` itself until `store.idle(debt)`. A present row writes
@@ -137,11 +137,11 @@ The projector folds the source into immutable generations (STORE-SPEC
   `4096 / dims` rows (at least 1, at most 32). A query scores a row from
   its section and reads only the sections that hold a row it kept.
 
-The IVF layout is 6:
+The IVF layout is 7:
 
 | Table | Key | Value |
 |---|---|---|
-| `name.runs` | generation, cluster, first block | up to 8 blocks end to end, each the sign plane, factors and keys of up to 32 rows |
+| `name.blocks` | generation, cluster, first block | a run of up to 8 blocks end to end, each the factors, sign plane and keys of up to 32 rows |
 | `name.codes` | generation, cluster, block, section | the rows' raw codes, end to end |
 | `name.places` | generation, row key | the row's cluster and slot, or a mask |
 | `name.fills` | generation | each non-empty cluster and its row count |
@@ -153,12 +153,17 @@ of its own. As blocks fill, equal runs join, so a block is rewritten at most
 three times after it fills and a cluster of 391 rows is 3 runs. Its row count
 alone tells a query which runs to read.
 
+A row's factors are three `f32` and a `u16`, in the order the scan leaves its
+sums. They are rounded so that the bound they give is never below the exact
+one, and a row the exact bound keeps is never skipped.
+
 A Store that holds an older layout is refused, and nothing in it changes:
 
 | Layout | Under `Open`, `declare_ivf` returns | Under `Migrate` |
 |---|---|---|
-| 5 (`name.planes`) | `Store(Missing("name.runs"))` | `store.seal` returns `Undeclared("name.planes")` |
-| 4 (`name.planes`), 3 (`name.scan_blocks`) | `Store(Missing("name.runs"))` | `declare_ivf` returns `Store(Schema(offset))`: `name.gens` has another row type |
+| 6 (`name.runs`) | `Store(Missing("name.blocks"))` | `store.seal` returns `Undeclared("name.runs")` |
+| 5 (`name.planes`) | `Store(Missing("name.blocks"))` | `store.seal` returns `Undeclared("name.planes")` |
+| 4 (`name.planes`), 3 (`name.scan_blocks`) | `Store(Missing("name.blocks"))` | `declare_ivf` returns `Store(Schema(offset))`: `name.gens` has another row type |
 
 To move such a Store, read its source rows with a program built on the
 release that wrote it, and put them into a fresh Store. This release cannot
@@ -306,16 +311,22 @@ keeps, and the newer generations' places of the rows it would admit. In a
 `run` it records those reads. Its result is approximate: rows outside the
 probed clusters are not seen.
 
-Median times on one busy x86-64 core, 64 clusters, `k` 10, unfiltered, over
-clustered data (recall@10 at least 0.999 throughout):
+Median times on one core of two busy x86-64 machines under `L2`, `k` 10,
+unfiltered, over clustered data in memory (recall@10 at least 0.998 at 1
+probe and 1.000 at the others):
 
-| Query | 10,000 × 128 | 2,000 × 768 |
-|---|---|---|
-| 1 probe | 142–270 µs | 65–149 µs |
-| 4 probes | 444–559 µs | 474–1,085 µs |
-| 16 probes | 707–1,206 µs | 1,387–6,086 µs |
-| `query_ivf_exact` | 3.0–3.3 ms | 2.1–3.5 ms |
-| Form A on the same rows | 4.5–12.3 ms | 1.7–3.5 ms |
+| Query | 10,000 × 128 | 100,000 × 128 | 2,000 × 768 | 10,000 × 768 |
+|---|---|---|---|---|
+| Clusters | 64 | 256 | 64 | 64 |
+| 1 probe | 136–140 µs | | 102–104 µs | 331–350 µs |
+| 4 probes | 254–271 µs | 387–400 µs | 434–468 µs | 710–761 µs |
+| 16 probes | 415–457 µs | 776–801 µs | 1,142–1,178 µs | 1,427–1,624 µs |
+| 64 probes | 912–965 µs | 1,916–1,967 µs | | 4.1–9.3 ms |
+| `query_ivf_exact` | 2.2–5.2 ms | | 2.3–5.4 ms | |
+
+A Store opened again from its checkpoint is slower: over 10,000 × 128 rows 1
+probe takes 145–154 µs, 16 take 547–585 µs and 64 take 1,270–1,722 µs. At
+768 dimensions 16 probes then run 4.4 times the instructions.
 
 Recall depends on the data. Over 6,000 × 128 rows in 64 clusters, one probe
 reached 0.999 under `L2` when the rows' centres lay far apart. When the
@@ -328,21 +339,21 @@ attempts more at 1 probe, 4 at 4 and 6 at 16.
 
 A write commits the source row alone. The index changes when `store.tend`
 folds it, so its cost is `tend`'s, and one fold of many rows costs far less a
-row than many folds. Median time of a commit and the folds it causes, and
-bytes written with folds, merges and a last checkpoint, at 10,000 rows and 64
+row than many folds. A one-row commit alone takes 0.06–0.14 ms. With the folds
+and merges it causes, a write runs this many instructions and writes this
+many bytes, a last checkpoint included, on average at 10,000 rows and 64
 clusters:
 
 | Write | 128 dimensions | 768 dimensions |
 |---|---|---|
-| Commit alone, one row | 0.06–0.08 ms | 0.07–0.14 ms |
-| Insert, folded at once | 1.1–1.4 ms, 517 KB | 2.7–3.3 ms, 1,967 KB |
-| Update, folded at once | 1.5–1.6 ms, 549 KB | 5.4–7.6 ms, 1,972 KB |
-| Delete, folded at once | 1.1–1.4 ms, 516 KB | 1.3–1.6 ms, 1,904 KB |
-| 256 inserts, folded at once | 41 ms, 1,091 KB | 166–203 ms, 5,009 KB |
+| Insert, folded at once | 33 M, 409 KB | 119 M, 1,849 KB |
+| Update, folded at once | 36 M, 441 KB | 118 M, 1,847 KB |
+| Delete, folded at once | 30 M, 413 KB | 105 M, 1,789 KB |
+| 256 inserts, folded at once | 259 M, 938 KB | 814 M, 4,177 KB |
 
-The bytes grow with the rows in the table, through merges (1,762 KB an insert
-at 40,000 × 128), and not with the rows in a cluster. The index takes 310
-bytes a row at 128 dimensions and 1,140 at 768, beside the source.
+The bytes grow with the rows in the table, through merges (1,307 KB an insert
+at 40,000 × 128), and not with the rows in a cluster. The index takes 290
+bytes a row at 128 dimensions and 1,100 at 768, beside the source.
 
 ## Filtering
 
@@ -426,7 +437,7 @@ budget stops with it, never with fewer probes than the plan chose.
   around 16 centres into three live generations of one lineage and
   queries at 4 probes. Each query reads at most 4 clusters in all,
   counted as the distinct (generation, cluster) prefixes of its reads of
-  `far.runs`, and recall@10 against form A is at least 0.95. Code
+  `far.blocks`, and recall@10 against form A is at least 0.95. Code
   that spends `probes` per generation reads more than 4.
 - `ivf_drift` trains on 512 rows around 16 centres, then adds 2,048 rows
   around 8 centres with every coordinate in 40 .. 100, all of it on one
@@ -475,8 +486,13 @@ budget stops with it, never with fewer probes than the plan chose.
   must be the brute-force ranking and a query that reads every cluster must
   find at least 95% of the best rows. After the last rebuild the index must
   be read, with recall@10 of at least 0.95 at four probes.
-- `ivf_old_layout` declares form B over layout 3's tables, then
-  layout 5's. `Open` and `Migrate` refuse each as they refuse a Store that
+- `ivf_bounds` compares the bound of every row of a block, near its centroid
+  and far from it, with the RaBitQ bound worked out in `f64` from the vectors,
+  at 32 to 2,048 dimensions under both metrics. It may never be below that
+  bound, nor above it by more than the rounding allowed. The mask must agree
+  with the bounds, and a block of fewer rows must give them the same ones.
+- `ivf_old_layout` declares form B over the tables of layouts 3, 5 and 6 in
+  turn. `Open` and `Migrate` refuse each as they refuse a Store that
   layout wrote, and the source rows stay readable under the old declaration.
 - `ivf_power_cut` stops a simulated disk before each write or barrier of a
   fold, merge and checkpoint in turn, cuts its power, and reopens the store.

@@ -7,57 +7,75 @@ const RUN_BLOCKS: u32 = 8
 // Code bytes a section aims at.
 const SECTION_BYTES: u64 = 4096
 
-// Each slot's base, f and g as f64 and its popcount as u32.
-const FACTOR_BYTES: u64 = 28
+// The factor columns of a block, base, f and g as f32 and the popcount as u16,
+// are COLUMNS groups of up to 8 f32 or 16 u16 each.
+const COLUMNS: u64 = 14
 
 // Up to 32 vectors of one cluster of one generation. Its stored bytes are the
-// sign plane, then the columns base, f, g and pop and the end of each slot's
-// key as u32, all little-endian and one element a slot, then the keys end to
-// end. Byte p * 32 + v of the sign plane holds the signs of dimensions
-// 8p .. 8p + 7 of vector v. A cluster's whole blocks are stored end to end in
-// runs of RUN_BLOCKS and then of smaller powers of two, and a last block that
-// is not whole alone, so its row count tells its runs.
+// factor columns base, f, g and pop, then the sign plane, then the end of each
+// slot's key as u32, all little-endian, then the keys end to end. The columns
+// keep the order scan_block leaves its sums in: base, f and g each are a group
+// of slots 0, 4, 8, .., then of 1, 5, 9, .., of 2, 6, .. and of 3, 7, .., and
+// pop is a group of the even slots, then of the odd ones. Every group of a
+// block of n slots has ceil(n / 4) * 4 bytes, so a load of a whole group of 32
+// bytes stays inside the block, in the sign plane at the furthest. Byte
+// p * 32 + v of the sign plane holds the signs of dimensions 8p .. 8p + 7 of
+// vector v. A cluster's whole blocks are stored end to end in runs of
+// RUN_BLOCKS and then of smaller powers of two, and a last block that is not
+// whole alone, so its row count tells its runs. `head` is the columns, with
+// room for BATCH slots, and the sign plane.
 type Block {
-    signs: Bytes,
-    keys: List[Bytes],
-    base: List[f64],
-    f: List[f64],
-    g: List[f64],
-    pop: List[u32]
+    head: Bytes,
+    keys: List[Bytes]
+}
+
+// The bytes of one group of factors in a block of `count` slots.
+fn group_bytes(count: u64) -> u64 {
+    (count + 3) / 4 * 4
+}
+
+// Where the sign plane of a block of `count` slots starts.
+fn signs_at(count: u64) -> u64 {
+    COLUMNS * group_bytes(count)
+}
+
+// The bytes of a block of `count` slots before its keys' ends.
+fn head_bytes(padded: u64, count: u64) -> u64 {
+    signs_at(count) + padded / 8 * BATCH
 }
 
 fn empty_block(padded: u64) -> Block {
-    let mut signs: Bytes = list.new()
-    list.fill(mut signs, padded / 8 * BATCH, 0u8)
-    Block(
-        signs: take signs,
-        keys: list.new(),
-        base: list.new(),
-        f: list.new(),
-        g: list.new(),
-        pop: list.new(),
-    )
+    let mut head: Bytes = list.new()
+    list.fill(mut head, head_bytes(padded, BATCH), 0u8)
+    Block(head: take head, keys: list.new())
+}
+
+fn set_slot(mut head: Bytes, padded: u64, slot: u64, row: Encoded) {
+    let base = (slot % 4 * 8 + slot / 4) * 4
+    list.set_word_le(mut head, base, float.to_bits32(row.base))
+    list.set_word_le(mut head, base + 128, float.to_bits32(row.f))
+    list.set_word_le(mut head, base + 256, float.to_bits32(row.g))
+    list.set_word_le(mut head, 384 + (slot % 2 * 16 + slot / 2) * 2, row.pop)
+    let signs = signs_at(BATCH)
+    for p in 0u64 .. padded / 8 {
+        head[signs + p * BATCH + slot] = row.signs[p]
+    }
 }
 
 fn put_block(mut out: Bytes, b: Block) {
-    let count = list.len(b.keys)
     let mut held = 0u64
     for key in b.keys {
         held += list.len(key)
     }
-    list.reserve(mut out, list.len(b.signs) + count * (FACTOR_BYTES + 4) + held)
-    list.append(mut out, b.signs)
-    for x in b.base {
-        list.put_word_le(mut out, float.to_bits64(x))
-    }
-    for x in b.f {
-        list.put_word_le(mut out, float.to_bits64(x))
-    }
-    for x in b.g {
-        list.put_word_le(mut out, float.to_bits64(x))
-    }
-    for x in b.pop {
-        list.put_word_le(mut out, x)
+    list.reserve(mut out, list.len(b.head) + list.len(b.keys) * 4 + held)
+    let group = group_bytes(list.len(b.keys))
+    if group == BATCH {
+        list.append(mut out, b.head)
+    } else {
+        for c in 0u64 .. COLUMNS {
+            list.append(mut out, list.slice(b.head, c * BATCH, c * BATCH + group))
+        }
+        list.append(mut out, list.slice(b.head, signs_at(BATCH), list.len(b.head)))
     }
     let mut end = 0u32
     for key in b.keys {
@@ -72,7 +90,7 @@ fn put_block(mut out: Bytes, b: Block) {
 // Where the block of `count` slots that starts at `from` in a run ends, or
 // None when the run does not hold it whole.
 fn block_end(run: Bytes, from: u64, padded: u64, count: u64) -> Option[u64] {
-    let keys_at = from + padded / 8 * BATCH + count * (FACTOR_BYTES + 4)
+    let keys_at = from + head_bytes(padded, count) + count * 4
     if count == 0 || count > BATCH || list.len(run) < keys_at {
         return None
     }
@@ -84,13 +102,9 @@ fn block_end(run: Bytes, from: u64, padded: u64, count: u64) -> Option[u64] {
     Some(end)
 }
 
-fn f64_at(raw: Bytes, at: u64) -> f64 {
-    float.from_bits64(list.word_le(raw, at))
-}
-
 // The key of slot `slot` in a block of `count` slots.
 fn slot_key(raw: Bytes, padded: u64, count: u64, slot: u64) -> View[Bytes] in raw {
-    let ends = padded / 8 * BATCH + count * FACTOR_BYTES
+    let ends = head_bytes(padded, count)
     let keys_at = ends + count * 4
     let from: u32 = if slot == 0 {
         0
@@ -102,15 +116,18 @@ fn slot_key(raw: Bytes, padded: u64, count: u64, slot: u64) -> View[Bytes] in ra
 }
 
 fn block_of(raw: Bytes, padded: u64, count: u64) -> Block {
-    let signs = padded / 8 * BATCH
     let mut b = empty_block(padded)
-    list.copy_from_slice(mut b.signs, 0, list.slice(raw, 0, signs))
+    let group = group_bytes(count)
+    for c in 0u64 .. COLUMNS {
+        list.copy_from_slice(mut b.head, c * BATCH, list.slice(raw, c * group, (c + 1) * group))
+    }
+    list.copy_from_slice(
+        mut b.head,
+        signs_at(BATCH),
+        list.slice(raw, signs_at(count), head_bytes(padded, count)),
+    )
     for slot in 0u64 .. count {
         list.push(mut b.keys, clone(slot_key(raw, padded, count, slot)))
-        list.push(mut b.base, f64_at(raw, signs + slot * 8))
-        list.push(mut b.f, f64_at(raw, signs + (count + slot) * 8))
-        list.push(mut b.g, f64_at(raw, signs + (2 * count + slot) * 8))
-        list.push(mut b.pop, list.word_le(raw, signs + count * 24 + slot * 4))
     }
     take b
 }
@@ -172,4 +189,71 @@ fn scan_block(signs: Bytes, luts: Bytes, pairs: u64, mut out: Bytes) {
     let high: Simd[u8, 32] = simd.cast(odd)
     list.set_lanes(mut out, 0, even)
     list.set_lanes(mut out, 32, high)
+}
+
+// The slots of one block whose 1-bit bound, less the score of the cluster's
+// centroid, reaches `floor`, as a mask over all BATCH slots, where the bits past
+// the block's `count` say nothing. `sums` is what scan_block left for the block.
+// The bound of slot v goes to over[v % 4 * 8 + v / 4].
+fn bound_block(
+    raw: Bytes,
+    count: u64,
+    sums: Bytes,
+    p: Probe,
+    floor: f32,
+    mut over: Inline[f32, 32],
+) -> u64 {
+    let lo2: Simd[f32, 8] = simd.splat(p.lo2)
+    let delta2: Simd[f32, 8] = simd.splat(p.delta2)
+    let total: Simd[f32, 8] = simd.splat(p.total)
+    let norm: Simd[f32, 8] = simd.splat(p.norm)
+    let least: Simd[f32, 8] = simd.splat(floor)
+    let low: Simd[u32, 8] = simd.splat(65535)
+    // v | 0x4b000000 is the f32 2^23 + v for v below 2^23. simd.from_int
+    // converts lane by lane.
+    let unit: Simd[u32, 8] = simd.splat(1258291200)
+    let whole: Simd[f32, 8] = simd.splat(8388608.0)
+    let group = group_bytes(count)
+    let mut below: Simd[u32, 8] = simd.splat(0)
+    for half in 0u64 .. 2 {
+        let two_sums: Simd[u32, 8] = simd.cast((list.lanes(sums, half * 32) : Simd[u8, 32]))
+        let two_pops: Simd[
+            u32,
+            8,
+        ] = simd.cast((list.lanes(raw, (12 + half) * group) : Simd[u8, 32]))
+        for upper in 0u64 .. 2 {
+            let j = half + 2 * upper
+            let (sum_u, pop_u) = if upper == 0 {
+                (two_sums & low, two_pops & low)
+            } else {
+                (two_sums >> 16, two_pops >> 16)
+            }
+            let sum: Simd[f32, 8] = simd.sub(simd.from_bits(sum_u | unit), whole)
+            let pop: Simd[f32, 8] = simd.sub(simd.from_bits(pop_u | unit), whole)
+            let base: Simd[
+                f32,
+                8,
+            ] = simd.from_bits(
+                (simd.cast((list.lanes(raw, j * group) : Simd[u8, 32])) : Simd[u32, 8]),
+            )
+            let f: Simd[
+                f32,
+                8,
+            ] = simd.from_bits(
+                (simd.cast((list.lanes(raw, (4 + j) * group) : Simd[u8, 32])) : Simd[u32, 8]),
+            )
+            let g: Simd[
+                f32,
+                8,
+            ] = simd.from_bits(
+                (simd.cast((list.lanes(raw, (8 + j) * group) : Simd[u8, 32])) : Simd[u32, 8]),
+            )
+            let turned = simd.sub(simd.add(simd.mul(lo2, pop), simd.mul(delta2, sum)), total)
+            let bound = simd.add(simd.add(base, simd.mul(f, turned)), simd.mul(g, norm))
+            inline.set_lanes(mut over, j * 8, bound)
+            let byte: Simd[u32, 8] = simd.splat(255u32 << int.narrow(j * 8))
+            below = below | simd.lt(bound, least) & byte
+        }
+    }
+    simd.bitmask((simd.cast(below) : Simd[u8, 32])) ^ 4294967295
 }

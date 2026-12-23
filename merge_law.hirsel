@@ -208,3 +208,155 @@ pub fn check_scan_sums() {
         }
     }
 }
+
+// One block of rows near and far from a centroid, whose bounds must be at
+// least RaBitQ's in f64 and above them by no more than the margin of g.
+pub fn check_bounds(metric: Metric, dims: u64) {
+    let padded = padded_dims(dims)
+    let pairs = padded / 8
+    let rotation = rotation_signs(padded)
+    let mut state = 0xb0d5u64 + dims
+    let mut codes: List[List[i8]] = list.new()
+    // A centroid, a query and the rows: the first is the centroid itself and
+    // the second differs from it in one place.
+    for r in 0u64 .. BATCH + 2 {
+        let mut row: List[i8] = list.new()
+        for j in 0u64 .. dims {
+            state = store.splitmix64(state)
+            let any: i8 = int.truncate(state)
+            list.push(
+                mut row,
+                if r == 2 || r == 3 && j != 0 {
+                    codes[0][j]
+                } else if r % 3 == 1 {
+                    any / 16
+                } else {
+                    any
+                },
+            )
+        }
+        list.push(mut codes, take row)
+    }
+    let mut centroids: Bytes = list.new()
+    push_code(mut centroids, codes[0])
+    let t = Trained(id: None, clusters: 1, centroids: take centroids)
+    let mut block = empty_block(padded)
+    for slot in 0u64 .. BATCH {
+        let row = encode(t, metric, dims, padded, rotation, prepare(L2, codes[slot + 2]))
+        set_slot(mut block.head, padded, slot, row)
+        list.push(mut block.keys, [int.truncate(slot)])
+    }
+    let mut raw: Bytes = list.new()
+    put_block(mut raw, block)
+    let mut rotated_c: Bytes = list.new()
+    for x in rotate(rotation, padded, widened(codes[0], padded)) {
+        list.put_word_le(mut rotated_c, (int.truncate(x >> 1) : u32))
+    }
+    let mut residual: List[i32] = list.new()
+    list.fill(mut residual, padded, 0i32)
+    let mut luts: Bytes = list.new()
+    list.fill(mut luts, padded * 4, 0u8)
+    let m = match metric {
+        Dot => 1.0f64,
+        L2 => 2.0f64,
+    }
+    let d2 = 0 - score(L2, codes[1], codes[0])
+    let p = probe_of(
+        m,
+        score(metric, codes[1], codes[0]),
+        d2,
+        rotate_once_half(codes[1], padded),
+        rotated_c,
+        padded,
+        mut residual,
+        mut luts,
+    )
+    let mut sums: Bytes = list.new()
+    list.fill(mut sums, 2 * BATCH, 0u8)
+    scan_block(list.slice(raw, signs_at(BATCH), list.len(raw)), luts, pairs, mut sums)
+    let mut over: Inline[f32, 32] = [0.0; 32]
+    let _ = bound_block(raw, BATCH, sums, p, 0.0, mut over)
+    let floor = over[7]
+    let hits = bound_block(raw, BATCH, sums, p, floor, mut over)
+    // A block of fewer rows is stored narrower, reads back as it was and gives
+    // its rows the same bounds.
+    for count in [1u64, 4u64, 6u64, 19u64, 29u64] {
+        let mut part = block_of(raw, padded, BATCH)
+        list.truncate(mut part.keys, count)
+        let mut stored: Bytes = list.new()
+        put_block(mut stored, part)
+        let mut again: Bytes = list.new()
+        put_block(mut again, block_of(stored, padded, count))
+        if block_end(stored, 0, padded, count) != Some(list.len(stored)) || again != stored {
+            fail("\(dims) dimensions: a block of \(count) rows reads back as another")
+        }
+        let mut few: Inline[f32, 32] = [0.0; 32]
+        let kept = bound_block(stored, count, sums, p, floor, mut few)
+        for slot in 0u64 .. count {
+            let at = slot % 4 * 8 + slot / 4
+            if !float.eq(few[at], over[at]) || ((kept ^ hits) >> int.narrow(slot)) & 1 != 0 {
+                fail("\(dims) dimensions, slot \(slot): another bound in a block of \(count) rows")
+            }
+        }
+    }
+    let mut lo = residual[0]
+    let mut hi = residual[0]
+    let mut total = 0i64
+    for x in residual {
+        lo = order.min(lo, x)
+        hi = order.max(hi, x)
+        total += int.widen(x)
+    }
+    let lof = to_f64(int.widen(lo))
+    let delta = (to_f64(int.widen(hi)) - lof) / 15.0
+    let n = to_f64(int.narrow(padded))
+    for slot in 0u64 .. BATCH {
+        let mut apart: List[i64] = list.new()
+        let mut r2 = 0i64
+        let mut rc = 0i64
+        for j in 0u64 .. dims {
+            let c: i64 = int.widen(codes[0][j])
+            let x: i64 = int.widen(codes[slot + 2][j])
+            list.push(mut apart, x - c)
+            r2 += (x - c) * (x - c)
+            rc += (x - c) * c
+        }
+        list.fill(mut apart, padded - dims, 0i64)
+        let mut sabs = 0i64
+        let mut pop = 0i64
+        let mut sum = 0i64
+        let turned = rotate(rotation, padded, take apart)
+        for j in 0u64 .. padded {
+            sabs += int.abs(turned[j])
+            if turned[j] >= 0 {
+                pop += 1
+                // The table entry of dimension j alone is its 4-bit code.
+                sum += int.widen(luts[j / 4 * 16 + (1u64 << int.narrow(j % 4))])
+            }
+        }
+        let base = match metric {
+            Dot => to_f64(rc),
+            L2 => 0.0 - to_f64(r2),
+        }
+        let mut want = base
+        let mut wide = 0.0f64
+        if r2 != 0 {
+            let r = float.sqrt(to_f64(r2))
+            let xo = to_f64(sabs) / (n * n * r)
+            let rest = float.sqrt(std.float.max(1.0 - xo * xo, 0.0))
+            wide = m * float.sqrt(to_f64(d2)) * r * EPSILON0 * rest / (xo * float.sqrt(n - 1.0))
+            let bits = 4.0 * m * (lof * to_f64(pop) + delta * to_f64(sum)) - 2.0 * m * to_f64(total)
+            want = base + to_f64(r2) / to_f64(sabs) * bits + wide
+        }
+        let at = slot % 4 * 8 + slot / 4
+        let got: f64 = float.widen(over[at])
+        if float.lt(got, want)
+            || float.lt(want + wide / 2048.0 + float.abs(base) / 2097152.0, got) {
+            fail("\(dims) dimensions, slot \(slot): a bound of \(got), not \(want)")
+        }
+        if (hits >> int.narrow(slot)) & 1 == 1 && float.lt(over[at], floor)
+            || (hits >> int.narrow(slot)) & 1 == 0 && !float.lt(over[at], floor) {
+            fail("\(dims) dimensions, slot \(slot): the mask disagrees with its bound")
+        }
+    }
+}

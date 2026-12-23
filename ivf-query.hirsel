@@ -127,11 +127,11 @@ fn holds(sorted: List[Bytes], key: Bytes) -> bool {
 // The query's residual against one cluster, rotated, and its 4-bit
 // quantization: q'_j ~ lo + delta * code_j.
 type Probe {
-    lo2: f64,
-    delta2: f64,
-    total: f64,
+    lo2: f32,
+    delta2: f32,
+    total: f32,
     centre: f64,
-    norm: f64
+    norm: f32
 }
 
 fn probe_of(
@@ -147,8 +147,7 @@ fn probe_of(
     let mut lo = 2147483647i32
     let mut hi = -2147483648i32
     let mut total = 0i64
-    let rlen = list.len(rotated_c)
-    if rlen == padded * 4 {
+    if list.len(rotated_c) != 0 {
         let mut vlo: Simd[i32, 8] = simd.splat(2147483647i32)
         let mut vhi: Simd[i32, 8] = simd.splat(-2147483648i32)
         let mut vsum: Simd[i32, 8] = simd.splat(0i32)
@@ -234,7 +233,7 @@ fn probe_of(
                 hi = hil[k]
             }
         }
-    } else if rlen == 0 {
+    } else {
         let mut vlo: Simd[i32, 8] = simd.splat(2147483647i32)
         let mut vhi: Simd[i32, 8] = simd.splat(-2147483648i32)
         let mut lanes: Inline[i32, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
@@ -267,25 +266,6 @@ fn probe_of(
             if hil[k] > hi {
                 hi = hil[k]
             }
-        }
-    } else {
-        let mut j = 0u64
-        let mut at = 0u64
-        while j < padded {
-            let c64: i64 = int.truncate((list.word_le(rotated_c, at) : u64))
-            let c32: i32 = int.truncate(c64 >> 1)
-            let x = int.wrapping_sub(rotated_q[j], c32)
-            if x < lo {
-                lo = x
-            }
-            if x > hi {
-                hi = x
-            }
-            let xw: i64 = int.widen(x)
-            total = int.wrapping_add(total, xw)
-            residual[j] = x
-            j += 1
-            at += 8
         }
     }
     let lo_u32: u32 = int.truncate(lo)
@@ -354,11 +334,11 @@ fn probe_of(
     let totf: f64 = float.from_int(total)
     let d2f: f64 = float.from_int(d2)
     Probe(
-        lo2: 4.0 * m * lof,
-        delta2: 4.0 * m * delta,
-        total: 2.0 * m * totf,
+        lo2: float.narrow(4.0 * m * lof),
+        delta2: float.narrow(4.0 * m * delta),
+        total: float.narrow(2.0 * m * totf),
         centre: float.from_int(cluster_score),
-        norm: m * float.sqrt(d2f),
+        norm: float.narrow(m * float.sqrt(d2f)),
     )
 }
 
@@ -895,6 +875,7 @@ fn search[K, V](
     let mut prepared_l2: Option[Prepared] = None
     let mut sums: Bytes = list.new()
     list.fill(mut sums, 2 * BATCH, 0u8)
+    let mut over: Inline[f32, 32] = [0.0; 32]
     let m = match v.metric {
         Dot => 1.0f64,
         L2 => 2.0f64,
@@ -947,7 +928,7 @@ fn search[K, V](
             }
             next += 1
         }
-        let runs = store.fetch_many(tx, v.tables.runs, keys) ?=> |e| Store(e)
+        let runs = store.fetch_many(tx, v.tables.blocks, keys) ?=> |e| Store(e)
         // Batch-fetch the rotated centroids for every cluster in this read
         // that can reach a full bar and need a 1-bit probe.
         let mut rot_keys: List[(u32, u32)] = list.new()
@@ -1032,10 +1013,9 @@ fn search[K, V](
                             Some(pos) => match view rotated_rows[pos] {
                                 Some(
                                     found_rot,
-                                ) if list.len(found_rot) == v.padded * 4
-                                    || list.len(found_rot)
-                                        == v.padded
-                                            * 8 => probe_of(
+                                ) if list.len(found_rot)
+                                    == v.padded
+                                        * 4 => probe_of(
                                     m,
                                     c_score,
                                     d2,
@@ -1078,189 +1058,43 @@ fn search[K, V](
                 lots[lot].from = start
                 lots[lot].to = stop
                 let raw = list.slice(run, start, stop)
-                if option.is_some(probe) {
-                    scan_block(raw, luts, pairs, mut sums)
-                }
-                let factors = pairs * BATCH
-                let mut last = BATCH
+                let mut hits = 4294967295u64 >> int.narrow(BATCH - count)
+                let mut centre = UNBOUNDED
                 if let Some(p) = view probe {
-                    let f_at = factors + count * 8
-                    let g_at = factors + count * 16
-                    let pop_at = factors + count * 24
-                    let v_lo2: Simd[f64, 4] = simd.splat(p.lo2)
-                    let v_delta2: Simd[f64, 4] = simd.splat(p.delta2)
-                    let v_total: Simd[f64, 4] = simd.splat(p.total)
-                    let v_centre: Simd[f64, 4] = simd.splat(p.centre)
-                    let v_norm: Simd[f64, 4] = simd.splat(p.norm)
-                    let v_bar: Simd[f64, 4] = simd.splat(bar)
-                    let mut b_lanes: Inline[f64, 4] = [0.0, 0.0, 0.0, 0.0]
-                    let mut slot = 0u64
-                    while slot + 4 <= count {
-                        let se: u32 = list.word_le(sums, slot)
-                        let so: u32 = list.word_le(sums, 32 + slot)
-                        let sum_u: Simd[
-                            u32,
-                            4,
-                        ] = simd.from([se & 65535, so & 65535, se >> 16, so >> 16])
-                        let sum_f32: Simd[f32, 4] = simd.from_int(sum_u)
-                        let sum_f: Simd[f64, 4] = simd.widen(sum_f32)
-                        let pop_u: Simd[
-                            u32,
-                            4,
-                        ] = simd.cast((list.lanes(raw, pop_at + slot * 4) : Simd[u8, 16]))
-                        let pop_f32: Simd[f32, 4] = simd.from_int(pop_u)
-                        let pop_f: Simd[f64, 4] = simd.widen(pop_f32)
-                        let base4: Simd[
-                            f64,
-                            4,
-                        ] = simd.from_bits(
-                            (
-                                simd.cast(
-                                    (list.lanes(raw, factors + slot * 8) : Simd[u8, 32]),
-                                ) : Simd[u64, 4]
-                            ),
-                        )
-                        let f4: Simd[
-                            f64,
-                            4,
-                        ] = simd.from_bits(
-                            (
-                                simd.cast(
-                                    (list.lanes(raw, f_at + slot * 8) : Simd[u8, 32]),
-                                ) : Simd[u64, 4]
-                            ),
-                        )
-                        let g4: Simd[
-                            f64,
-                            4,
-                        ] = simd.from_bits(
-                            (
-                                simd.cast(
-                                    (list.lanes(raw, g_at + slot * 8) : Simd[u8, 32]),
-                                ) : Simd[u64, 4]
-                            ),
-                        )
-                        let turned4 = simd.sub(
-                            simd.add(simd.mul(v_lo2, pop_f), simd.mul(v_delta2, sum_f)),
-                            v_total,
-                        )
-                        let bound4 = simd.add(
-                            simd.add(simd.add(v_centre, base4), simd.mul(f4, turned4)),
-                            simd.mul(g4, v_norm),
-                        )
-                        if simd.any(simd.ge(bound4, v_bar)) {
-                            inline.set_lanes(mut b_lanes, 0, bound4)
-                            for k in 0u64 .. 4 {
-                                let bound = b_lanes[k]
-                                if float.lt(bound, bar) {
-                                    continue
-                                }
-                                let sl = slot + k
-                                if let Only(_) = filter {
-                                    if !allowed_bytes(
-                                        v,
-                                        filter,
-                                        slot_key(raw, v.padded, count, sl),
-                                    )? {
-                                        continue
-                                    }
-                                }
-                                let part = sl / slots
-                                if part != last {
-                                    last = part
-                                    list.push(
-                                        mut sections,
-                                        Section(
-                                            lot: lot,
-                                            part: part,
-                                            from: list.len(kept),
-                                            count: 0,
-                                            high: bound,
-                                        ),
-                                    )
-                                }
-                                let s = list.len(sections) - 1
-                                sections[s].count = sections[s].count + 1
-                                if float.lt(sections[s].high, bound) {
-                                    sections[s].high = bound
-                                }
-                                list.push(mut kept, Kept(slot: sl, bound: bound))
-                            }
-                        }
-                        slot += 4
-                    }
-                    while slot < count {
-                        let sum: u16 = list.word_le(sums, (slot % 2) * 32 + slot / 2 * 2)
-                        let pop: u32 = list.word_le(raw, pop_at + slot * 4)
-                        let popi: i64 = int.widen(pop)
-                        let sumi: i64 = int.widen(sum)
-                        let popf: f64 = float.from_int(popi)
-                        let sumf: f64 = float.from_int(sumi)
-                        let turned = p.lo2 * popf + p.delta2 * sumf - p.total
-                        let base = float.from_bits64(list.word_le(raw, factors + slot * 8))
-                        let f = float.from_bits64(list.word_le(raw, f_at + slot * 8))
-                        let g = float.from_bits64(list.word_le(raw, g_at + slot * 8))
-                        let bound = p.centre + base + f * turned + g * p.norm
-                        if !float.lt(bound, bar) {
-                            let ok = match filter {
-                                Every => true,
-                                Only(
-                                    _,
-                                ) => allowed_bytes(
-                                    v,
-                                    filter,
-                                    slot_key(raw, v.padded, count, slot),
-                                )?,
-                            }
-                            if ok {
-                                let part = slot / slots
-                                if part != last {
-                                    last = part
-                                    list.push(
-                                        mut sections,
-                                        Section(
-                                            lot: lot,
-                                            part: part,
-                                            from: list.len(kept),
-                                            count: 0,
-                                            high: bound,
-                                        ),
-                                    )
-                                }
-                                let s = list.len(sections) - 1
-                                sections[s].count = sections[s].count + 1
-                                if float.lt(sections[s].high, bound) {
-                                    sections[s].high = bound
-                                }
-                                list.push(mut kept, Kept(slot: slot, bound: bound))
-                            }
-                        }
-                        slot += 1
-                    }
-                } else {
-                    for slot in 0u64 .. count {
+                    let signs = list.slice(raw, signs_at(count), list.len(raw))
+                    scan_block(signs, luts, pairs, mut sums)
+                    let floor = 0.0f32 - narrow_up(p.centre - bar)
+                    hits = hits & bound_block(raw, count, sums, p, floor, mut over)
+                    centre = p.centre
+                }
+                // One round for each section that holds a row left in `hits`.
+                while hits != 0 {
+                    let part = int.widen(int.trailing_zeros(hits)) / slots
+                    let mut mine = hits & ((1u64 << int.narrow((part + 1) * slots)) - 1)
+                    hits = hits ^ mine
+                    let from = list.len(kept)
+                    let mut high = 0.0 - UNBOUNDED
+                    while mine != 0 {
+                        let slot: u64 = int.widen(int.trailing_zeros(mine))
+                        mine = mine & (mine - 1)
                         if let Only(_) = filter {
                             if !allowed_bytes(v, filter, slot_key(raw, v.padded, count, slot))? {
                                 continue
                             }
                         }
-                        let part = slot / slots
-                        if part != last {
-                            last = part
-                            list.push(
-                                mut sections,
-                                Section(
-                                    lot: lot,
-                                    part: part,
-                                    from: list.len(kept),
-                                    count: 0,
-                                    high: UNBOUNDED,
-                                ),
-                            )
+                        let past: f64 = float.widen(over[slot % 4 * 8 + slot / 4])
+                        let bound = centre + past
+                        if float.lt(high, bound) {
+                            high = bound
                         }
-                        let s = list.len(sections) - 1
-                        sections[s].count = sections[s].count + 1
-                        list.push(mut kept, Kept(slot: slot, bound: UNBOUNDED))
+                        list.push(mut kept, Kept(slot: slot, bound: bound))
+                    }
+                    let here = list.len(kept) - from
+                    if here != 0 {
+                        list.push(
+                            mut sections,
+                            Section(lot: lot, part: part, from: from, count: here, high: high),
+                        )
                     }
                 }
                 lot += 1

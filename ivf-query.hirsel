@@ -353,49 +353,39 @@ fn cluster_scores(t: Trained, dims: u64, q: Prepared) -> List[i64] {
     take out
 }
 
-// One non-empty cluster of one generation, as the global ranking orders
-// it: its centroid's score, the generation's plan and the cluster.
+// One non-empty cluster of one generation: the generation's plan and the
+// cluster.
 type Pair {
-    score: i64,
     plan: u64,
     cluster: u64
 }
 
-// Every published generation's non-empty clusters, best first: score
-// descending, then the older generation, then the lower cluster.
-fn ranked_pairs(plans: List[GenPlan], lineals: List[Lineal]) -> List[Pair] {
-    let mut out: List[Pair] = list.new()
+// Every published generation's non-empty clusters, the older generation
+// first, then the lower cluster, and a heap of their ranks: the least rank
+// is the nearest centroid's, and of equal ones the first pair's. A rank is
+// the centroid's negated score, below 2^29 at MAX_PADDED dimensions, over
+// the pair's position. A query takes few of many clusters, so it pops those
+// it reads rather than sort all of them.
+type Ranking {
+    pairs: List[Pair],
+    waiting: Heap[i64]
+}
+
+fn ranked_pairs(plans: List[GenPlan], lineals: List[Lineal], clusters: u64) -> Ranking {
+    let mut pairs: List[Pair] = list.with_capacity(clusters)
+    let mut waiting: Heap[i64] = heap.new()
     for p in 0u64 .. list.len(plans) {
         let scores = view lineals[plans[p].lineage].scores
-        for c in 0u64 .. list.len(plans[p].fills) {
-            if plans[p].fills[c] != 0 {
-                list.push(mut out, Pair(score: scores[c], plan: p, cluster: c))
+        let fills = view plans[p].fills
+        for c in 0u64 .. list.len(fills) {
+            if fills[c] != 0 {
+                let at: i64 = int.narrow(list.len(pairs))
+                heap.push(mut waiting, (0 - scores[c]) * 4294967296 + at)
+                list.push(mut pairs, Pair(plan: p, cluster: c))
             }
         }
     }
-    std.list.sort(
-        mut out,
-        fn(a, b) -> Order {
-            if a.score > b.score {
-                Less
-            } else if a.score < b.score {
-                Greater
-            } else if a.plan != b.plan {
-                if a.plan < b.plan {
-                    Less
-                } else {
-                    Greater
-                }
-            } else if a.cluster < b.cluster {
-                Less
-            } else if a.cluster > b.cluster {
-                Greater
-            } else {
-                Equal
-            }
-        },
-    )
-    take out
+    Ranking(pairs: take pairs, waiting: take waiting)
 }
 
 // The filter's verdict on a generation's key, decoded from its bytes.
@@ -884,7 +874,9 @@ fn search[K, V](
         Every => list.len(changed) == 0 && list.len(ids) == 1,
         Only(_) => false,
     }
-    let ranked = ranked_pairs(plans, lineals)
+    let mut ranking = ranked_pairs(plans, lineals, clusters)
+    // The clusters read so far, best first.
+    let mut ranked: List[Pair] = list.new()
     let mut next = 0u64
     // A cluster counts toward the budget once it yields an allowed,
     // unmasked row, or is read against a full list. Past the budget, probe
@@ -895,14 +887,18 @@ fn search[K, V](
     // block, nearly all are read in any order, so picking gains nothing.
     let mut hold = 4 * r
     let pick = section_slots(v.dims) != BATCH
-    while next < list.len(ranked) && (counted < wide || list.len(best.top) < k) {
+    while heap.len(ranking.waiting) != 0 && (counted < wide || list.len(best.top) < k) {
         // The runs of every cluster the budget is certain to reach, in
         // one read.
         let from = next
         let mut keys: List[RunKey] = list.new()
         let mut lots: List[Lot] = list.new()
-        while next < list.len(ranked)
-            && (next == from || next - from + counted < wide && list.len(lots) < READ_BLOCKS) {
+        while (next == from || next - from + counted < wide && list.len(lots) < READ_BLOCKS) {
+            let Some(rank) = heap.pop(mut ranking.waiting) else {
+                break
+            }
+            let at: u32 = int.truncate(rank)
+            list.push(mut ranked, clone(ranking.pairs[int.widen(at)]))
             let plan = view plans[ranked[next].plan]
             let cluster = ranked[next].cluster
             let filled = plan.fills[cluster]

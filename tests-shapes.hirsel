@@ -356,9 +356,12 @@ fn cut_answers(db: store.Db, near: Near, far: Far, model: Model, what: String) w
     }
 }
 
-fn put_durably(mut db: store.Db, points: Points, take steps: List[Step]) waits {
-    let ran = result
-        .unwrap(store.run(
+fn put_durably(
+    mut db: store.Db,
+    points: Points,
+    take steps: List[Step],
+) -> Result[(), store.Error] waits {
+    let ran = store.run(
         mut db,
         None,
         (store.copy_env(points), take steps),
@@ -373,11 +376,11 @@ fn put_durably(mut db: store.Db, points: Points, take steps: List[Step]) waits {
             }
             Ok(())
         },
-    ))
+    )?
     let Committed(take done) = take ran else {
         fail("power cut: the rows did not commit")
     }
-    result.unwrap(store.durable(mut db, done.ticket))
+    store.durable(mut db, done.ticket)
 }
 
 // Builds and rebuilds the index, stopping the disk before its write or
@@ -416,6 +419,8 @@ fn cut_once(clock: Clock, random: Random, tasks: Tasks, stop: u64, seed: u64) ->
         list.push(mut first, Put(r, clone(c)))
         list.push(mut model, Some(take c))
     }
+    list.push(mut model, None)
+    let before = clone(model)
     let mut second: List[Step] = list.new()
     for r in 0u64 .. CUT_ROWS / 2 {
         if r % 3 == 0 {
@@ -427,16 +432,19 @@ fn cut_once(clock: Clock, random: Random, tasks: Tasks, stop: u64, seed: u64) ->
             model[r] = Some(take c)
         }
     }
+    let inserted = shape_code(2, 0x9835u64, 8)
+    list.push(mut second, Put(CUT_ROWS, clone(inserted)))
+    model[CUT_ROWS] = Some(take inserted)
     let mut db = result.unwrap(store.open(tasks, directory, clock, random, cut_options()))
     let (points, take near, take far) = bind_far(mut db, Migrate, L2, ordinal, cut_shape())
-    put_durably(mut db, points, take first)
+    result.unwrap(put_durably(mut db, points, take first))
     let _ = settle(mut db, far)
-    put_durably(mut db, points, take second)
     let (fire, fired): (Sender[bool], Receiver[bool]) = channel.new(1)
     result.unwrap(channel.send(gate, ArmStop(after: stop, scope: WriteOrBarrier, fired: take fire)))
     // Fold the changed rows, merge the generations and publish the pages.
-    let mut failed = false
-    loop {
+    let acknowledged = result.is_ok(put_durably(mut db, points, take second))
+    let mut failed = !acknowledged
+    while !failed {
         match store.tend(mut db, store.Limits(rows: 32, byte_limit: 1048576, postings: 512)) {
             Ok(debt) if store.idle(debt) => break,
             Ok(_) => {},
@@ -471,10 +479,37 @@ fn cut_once(clock: Clock, random: Random, tasks: Tasks, stop: u64, seed: u64) ->
     let (after, server) = std.sim.fs.mount(tasks, clock, take image, 262144, bytes 33554432)
     let mut reopened = result.unwrap(store.open(tasks, after, clock, random, cut_options()))
     let (
-        _,
+        recovered,
         take near_after,
         take far_after,
     ) = bind_far(mut reopened, Open, L2, ordinal, cut_shape())
+    let Seen(
+        take found,
+    ) = result
+        .unwrap(store.look(
+        result.unwrap(store.reader(reopened)),
+        store.snapshot(reopened),
+        None,
+        store.copy_env(recovered),
+        fn(tx, table) -> Model {
+            let mut rows: Model = list.new()
+            for id in 0u64 .. CUT_ROWS + 1 {
+                let item = result.unwrap(store.fetch(tx, table, id))
+                list.push(mut rows, take item)
+            }
+            take rows
+        },
+    )) else {
+        fail("power cut: could not read source")
+    }
+    if !acknowledged && option.is_some(found.value[0]) {
+        model = clone(before)
+    }
+    for i in 0u64 .. CUT_ROWS + 1 {
+        if found.value[i] != model[i] {
+            fail("power cut: recovered a partial source transaction")
+        }
+    }
     cut_answers(reopened, near_after, far_after, model, "\(what), reopened")
     let _ = settle(mut reopened, far_after)
     cut_answers(reopened, near_after, far_after, model, "\(what), rebuilt")

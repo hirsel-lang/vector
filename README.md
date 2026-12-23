@@ -24,9 +24,9 @@ The call deduplicates keys, fetches only those rows, and ranks current
 embeddings exactly by dot product or negative squared L2, then encoded
 key. It uses no shared centroids. The reader returns the current source
 revision and optional `Stored` value. Return `None` to narrow relevance.
-For more than 128 supplied keys, `store.prefetch_many` resolves cold
-paths together before ranking. It neither decodes rows nor logs reads.
-The scoring pass reads at most 128 rows at once.
+Before ranking, `store.prefetch_many` resolves cold paths together
+without decoding rows or logging reads. The scoring pass reads one
+distinct row at a time in input order.
 Missing keys and stale embeddings contribute no hit. A different space
 or an invalid vector refuses the query. Timing can vary with other rows.
 

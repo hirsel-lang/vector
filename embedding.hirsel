@@ -109,73 +109,46 @@ pub fn query_visible[K, V](
     }
     let mut seen: std.set.Set[Bytes] = std.set.new()
     let mut ranked: List[(Bytes, Neighbor[K])] = list.new()
-    // Resolve the cold paths together before a miss can discard any
-    // scoring. Real reads below still decide errors in input order.
-    if list.len(keys) > 128 {
-        if let Error(Missed) = store.prefetch_many(tx, table, keys) {
-            return Error(Store(Missed))
-        }
+    // Resolve all cold paths before scoring so a miss cannot discard
+    // earlier scores. The ordered reads below decide row errors.
+    if let Error(Missed) = store.prefetch_many(tx, table, keys) {
+        return Error(Store(Missed))
     }
-    let mut at = 0u64
-    while at < list.len(keys) limit list.len(keys) {
-        let mut group: List[K] = list.new()
-        let mut labels: List[Bytes] = list.new()
-        let end = order.min(at + 128, list.len(keys))
-        for j in at .. end {
-            let key = view keys[j]
-            let mut raw: Bytes = list.new()
-            std.codec.encode_key(store.key_codec(table), mut raw, key)
-            if std.set.insert(mut seen, clone(raw)) {
-                list.push(mut group, clone(key))
-                list.push(mut labels, take raw)
+    for key in keys {
+        let mut raw: Bytes = list.new()
+        std.codec.encode_key(store.key_codec(table), mut raw, key)
+        if !std.set.insert(mut seen, clone(raw)) {
+            continue
+        }
+        let Some(take value) = (store.fetch(tx, table, key) ?=> |e| Store(e)) else {
+            continue
+        }
+        let (current, Some(take stored)) = read(key, value) else {
+            continue
+        }
+        if current != stored.source_revision {
+            continue
+        }
+        if !compatible(space, stored.embedding) {
+            return Error(Mismatch)
+        }
+        let mut total = 0.0f64
+        for i in 0u64 .. space.dimensions {
+            let a = q.values[i]
+            let b = stored.embedding.values[i]
+            match space.distance {
+                Dot => {
+                    total += a * b
+                },
+                L2 => {
+                    total -= (a - b) * (a - b)
+                },
             }
         }
-        at = end
-        let batch = store.fetch_many(tx, table, group)
-        if let Error(Missed) = batch {
-            return Error(Store(Missed))
+        if !std.float.is_finite(total) {
+            return Error(NonFinite)
         }
-        for i in 0 .. list.len(group) {
-            let key = view group[i]
-            // On a batch error, an earlier row's own error still takes precedence.
-            let single = match view batch {
-                Ok(_) => None,
-                Error(_) => store.fetch(tx, table, key) ?=> |e| Store(e),
-            }
-            let selected = match view batch {
-                Ok(values) => view values[i],
-                Error(_) => view single,
-            }
-            let Some(value) = selected else {
-                continue
-            }
-            let (current, Some(take stored)) = read(key, value) else {
-                continue
-            }
-            if current != stored.source_revision {
-                continue
-            }
-            if !compatible(space, stored.embedding) {
-                return Error(Mismatch)
-            }
-            let mut total = 0.0f64
-            for dim in 0u64 .. space.dimensions {
-                let a = q.values[dim]
-                let b = stored.embedding.values[dim]
-                match space.distance {
-                    Dot => {
-                        total += a * b
-                    },
-                    L2 => {
-                        total -= (a - b) * (a - b)
-                    },
-                }
-            }
-            if !std.float.is_finite(total) {
-                return Error(NonFinite)
-            }
-            list.push(mut ranked, (clone(labels[i]), Neighbor(key: clone(key), score: total)))
-        }
+        list.push(mut ranked, (take raw, Neighbor(key: clone(key), score: total)))
     }
     std.list.sort(mut ranked, nearer)
     let mut out: List[Neighbor[K]] = list.new()

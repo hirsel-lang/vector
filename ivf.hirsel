@@ -768,7 +768,7 @@ fn start_generation[K, V](
         }
     }
     let meta = GenMeta(lineage: chosen, made: Some(take made))
-    store.put(mut tx, v.tables.gens, generation, take meta)?
+    store.put(mut tx, v.tables.gens, generation, meta)?
     lineage_of(tx, v, chosen)
 }
 
@@ -803,7 +803,7 @@ fn fold_generation[K, V](
     if let Some(made) = view meta.made {
         if !same_codes(made, now) {
             let void = GenMeta(lineage: meta.lineage, made: None)
-            store.put(mut tx, v.tables.gens, generation, take void)?
+            store.put(mut tx, v.tables.gens, generation, void)?
             return Ok(None)
         }
     }
@@ -824,9 +824,9 @@ fn put_lineage[K, V](
         for x in rotate(rotation, v.padded, widened(centroid, v.padded)) {
             list.put_word_le(mut turned, (int.truncate(x >> 1) : u32))
         }
-        store.put(mut tx, v.tables.rotated, (id, int.narrow(c)), take turned)?
+        store.put(mut tx, v.tables.rotated, (id, int.narrow(c)), turned)?
     }
-    store.put(mut tx, v.tables.lineages, id, take trained)
+    store.put(mut tx, v.tables.lineages, id, trained)
 }
 
 fn key_bytes[K, V](v: Ivf[K, V], key: K) -> Bytes {
@@ -993,7 +993,7 @@ fn put_run[K, V](
         let _ = store.delete(mut tx, v.tables.blocks, (generation, cluster, blk))?
     }
     put_block(mut run, block)
-    store.put(mut tx, v.tables.blocks, (generation, cluster, start), take run)
+    store.put(mut tx, v.tables.blocks, (generation, cluster, start), run)
 }
 
 fn append[K, V](
@@ -1023,7 +1023,7 @@ fn append[K, V](
     if (slot + 1) % slots == 0 || slot + 1 == BATCH {
         let codes = replace(mut w.open[position].codes, list.new())
         let section: u32 = int.narrow(slot / slots)
-        store.put(mut tx, v.tables.codes, (w.generation, cluster, blk, section), take codes)?
+        store.put(mut tx, v.tables.codes, (w.generation, cluster, blk, section), codes)?
     }
     if slot + 1 == BATCH {
         let block = replace(mut w.open[position].block, empty_block(v.padded))
@@ -1051,7 +1051,7 @@ fn finish[K, V](mut tx: store.Tx, v: Ivf[K, V], take w: Writer) -> Result[(), st
         if filled % 32 != 0 {
             let mut raw: Bytes = list.new()
             put_block(mut raw, o.block)
-            store.put(mut tx, v.tables.blocks, (w.generation, o.cluster, blk), take raw)?
+            store.put(mut tx, v.tables.blocks, (w.generation, o.cluster, blk), raw)?
         }
     }
     let mut raw: Bytes = list.new()
@@ -1061,7 +1061,7 @@ fn finish[K, V](mut tx: store.Tx, v: Ivf[K, V], take w: Writer) -> Result[(), st
             list.put_word_le(mut raw, w.filled[c])
         }
     }
-    store.put(mut tx, v.tables.fills, w.generation, take raw)
+    store.put(mut tx, v.tables.fills, w.generation, raw)
 }
 
 // The fold's apply: each put of the page encodes its row into the
@@ -1398,7 +1398,7 @@ fn merge_generation[K, V](
     }
     put_lineage(mut tx, as_made, merge.into, take derived)?
     let meta = GenMeta(lineage: Some(merge.into), made: Some(take made))
-    store.put(mut tx, v.tables.gens, merge.into, take meta)?
+    store.put(mut tx, v.tables.gens, merge.into, meta)?
     let t = lineage_of(tx, as_made, Some(merge.into))?
     Ok(Some((take as_made, take t)))
 }

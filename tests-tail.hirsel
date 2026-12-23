@@ -507,7 +507,7 @@ fn ivf_setups(clock: Clock, random: Random) -> Result[(), ()] waits {
         }
         list.push(mut moves, Bind(whole))
         list.push(mut moves, Settle)
-        play(clock, random, "a merge across the change", take moves)
+        play(clock, random, "a merge across the change", moves)
     }
     // Sixteen generations too small to train on hold back the fold of the
     // rows that make the table large enough, so the merge comes first.
@@ -531,7 +531,7 @@ fn ivf_setups(clock: Clock, random: Random) -> Result[(), ()] waits {
     for move in rest {
         list.push(mut moves, move)
     }
-    play(clock, random, "training in a merge", take moves)
+    play(clock, random, "training in a merge", moves)
     Ok(())
 }
 

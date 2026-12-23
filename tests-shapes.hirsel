@@ -451,6 +451,14 @@ fn cut_once(clock: Clock, random: Random, tasks: Tasks, stop: u64, seed: u64) ->
     }
     drop(take near)
     drop(take far)
+    // ArmStop closes the mount. Only the recovered image can be checked after that cut.
+    if let Some(Closed) = store.observe_teardown_poison(mut db) {
+        let Ok(true) = channel.try_receive(fired) else {
+            fail("\(what): the disk closed without the armed stop")
+        }
+        failed = true
+        store.allow_unverified_teardown(mut db)
+    }
     let closed = store.close(take db)
     failed = failed || result.is_err(closed)
     drop(take directory)

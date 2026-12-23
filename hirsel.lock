@@ -9,14 +9,14 @@ pkg_v1.Lock(
             kind: Published(
                 version: "1.0.5",
                 root: "sha256:8d73dc17e3960daa161782080e92dcfec28ae64ee912c328b5818ea433734118",
-                source: Via("hirsel.ai/s3@1"),
+                source: Via("hirsel.ai/s3@2"),
             ),
             edges: ["std@1"],
         )),
-        ("hirsel.ai/s3@1", LockRow(
+        ("hirsel.ai/s3@2", LockRow(
             kind: Published(
-                version: "1.7.7",
-                root: "sha256:76999cd25f5887185b76f6d44899bb22549a6ffae3c2d271093e12da171df4d5",
+                version: "2.0.0",
+                root: "sha256:81f448cef1cc2f44bfdb6cdd1dedfa0d03ac834451662d5ffbeac4534804098d",
                 source: Via("store@1"),
             ),
             edges: ["hirsel.ai/aws_sigv4@1", "std@1"],
@@ -34,7 +34,7 @@ pkg_v1.Lock(
         )),
         ("store@1", LockRow(
             kind: Toolchain,
-            edges: ["claim_rule@1", "hirsel.ai/s3@1", "std@1"],
+            edges: ["claim_rule@1", "hirsel.ai/s3@2", "std@1"],
         )),
     ],
 )

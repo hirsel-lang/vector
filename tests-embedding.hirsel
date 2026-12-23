@@ -1,0 +1,193 @@
+type Source: codec + send {
+    revision: u64,
+    stored: Option[vector.Stored]
+}
+
+type Sources = store.Table[u64, Source]
+
+fn bind_sources(mut db: store.Db, mode: store.Mode) -> Sources waits {
+    let mut d = match mode {
+        Migrate => result.unwrap(store.declare_migrate(mut db)),
+        _ => result.unwrap(store.declare(db, mode)),
+    }
+    let codec: std.codec.Codec[Source] = std.codec.of()
+    let decl = result.unwrap(store.declare_table_with(mut d, "sources", std.codec.key_u64(), codec))
+    let sources: Sources = result.unwrap(store.finish(mut d, take decl))
+    let _ = result.unwrap(store.seal(mut db, take d))
+    sources
+}
+
+fn example_space() -> vector.Space {
+    vector.Space(model: "example", revision: "r1", dimensions: 2, normalization: Raw, distance: Dot)
+}
+
+fn example_embedding(x: f64) -> vector.Embedding {
+    let mut values: List[f64] = list.new()
+    list.push(mut values, x)
+    list.push(mut values, 0.0)
+    vector.Embedding(space: example_space(), values: take values)
+}
+
+fn deliver(mut tx: store.Tx, t: Sources, rev: u64, x: f64) -> Result[vector.Install, store.Error] {
+    vector.install(
+        mut tx,
+        t,
+        4,
+        example_space(),
+        vector.Stored(source_revision: rev, embedding: example_embedding(x)),
+        scoped fn(row: Source) -> u64 {
+            row.revision
+        },
+        scoped fn(take row: Source, stored: vector.Stored) -> Source {
+            Source(revision: row.revision, stored: Some(clone(stored)))
+        },
+    )
+}
+
+fn visible(
+    tx: store.Tx,
+    t: Sources,
+    q: vector.Embedding,
+) -> Result[List[vector.Neighbor[u64]], vector.EmbeddingError] {
+    let mut keys: List[u64] = list.new()
+    for key in [8u64, 4u64, 3u64, 4u64, 1u64] {
+        list.push(mut keys, key)
+    }
+    vector.query_visible(
+        tx,
+        t,
+        keys,
+        example_space(),
+        q,
+        2,
+        scoped fn(_key: u64, row: Source) -> (u64, Option[vector.Stored]) {
+            (row.revision, clone(row.stored))
+        },
+    )
+}
+
+/// bug: delayed embeddings overwrite newer rows or survive a restart and rank against a different space.
+/// oracle: dot with (1,0) gives the first coordinate of each permitted current row.
+@test
+fn visible_embeddings(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "sources-")
+    let dir = result.unwrap(host.mkdtemp(d, mut name))
+    let options = store.writer_opening(Directory, 2147483648, store.default_settings())
+    let mut db = result.unwrap(store.open(tasks, dir, clock, random, options))
+    let t = bind_sources(mut db, Migrate)
+    let Committed(
+        _,
+    ) = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        store.copy_env(t),
+        fn(mut tx, t) -> Result[(), store.Error] {
+            for key in 0u64 .. 10 {
+                let mut e = example_embedding(
+                    if key == 8 {
+                        2.0
+                    } else {
+                        100.0
+                    },
+                )
+                if key == 9 {
+                    e.space.model = "other"
+                }
+                let rev = if key == 1 {
+                    2u64
+                } else {
+                    1u64
+                }
+                store.put(
+                    mut tx,
+                    t,
+                    key,
+                    Source(
+                        revision: rev,
+                        stored: Some(vector.Stored(source_revision: 1, embedding: take e)),
+                    ),
+                )?
+            }
+            let _ = store.delete(mut tx, t, 3)?
+            store.put(mut tx, t, 4, Source(revision: 2, stored: None))?
+            let Installed = deliver(mut tx, t, 2, 2.0)? else {
+                fail("current embedding refused")
+            }
+            let Stale = deliver(mut tx, t, 1, 7.0)? else {
+                fail("late write accepted")
+            }
+            Ok(())
+        },
+    )) else {
+        fail("ingest did not commit")
+    }
+    result.unwrap(store.close(take db))
+    let mut after = result.unwrap(store.open(tasks, dir, clock, random, options))
+    let opened = bind_sources(mut after, Open)
+    let Committed(
+        _,
+    ) = result
+        .unwrap(store.run(
+        mut after,
+        None,
+        store.copy_env(opened),
+        fn(mut tx, t) -> Result[(), store.Error] {
+            let Stale = deliver(mut tx, t, 1, 7.0)? else {
+                fail("late write accepted after reopen")
+            }
+            for i in 0u64 .. 6 {
+                let mut q = example_embedding(1.0)
+                match i {
+                    0 => {
+                        q.space.model = "other"
+                    },
+                    1 => {
+                        q.space.revision = "r2"
+                    },
+                    2 => {
+                        q.space.dimensions = 3
+                    },
+                    3 => {
+                        q.space.normalization = Unit
+                    },
+                    4 => {
+                        q.space.distance = L2
+                    },
+                    _ => {
+                        list.push(mut q.values, 0.0)
+                    },
+                }
+                let Error(Mismatch) = visible(tx, t, q) else {
+                    fail("different space ranked")
+                }
+            }
+            let Ok(hits) = visible(tx, t, example_embedding(1.0)) else {
+                fail("visible query refused")
+            }
+            if list.len(hits) != 2
+                || hits[0].key != 4
+                || hits[1].key != 8
+                || !float.eq(hits[0].score, 2.0)
+                || !float.eq(hits[1].score, 2.0) {
+                fail("wrong current rows, scores or tie order")
+            }
+            let _ = store.delete(mut tx, t, 4)?
+            let Stale = deliver(mut tx, t, 2, 7.0)? else {
+                fail("deleted row recreated")
+            }
+            let Ok(one) = visible(tx, t, example_embedding(1.0)) else {
+                fail("delete query refused")
+            }
+            if list.len(one) != 1 || one[0].key != 8 {
+                fail("delete left a ranked vector")
+            }
+            Ok(())
+        },
+    )) else {
+        fail("reopened transaction did not commit")
+    }
+    result.unwrap(store.close(take after))
+    Ok(())
+}

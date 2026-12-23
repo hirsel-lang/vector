@@ -7,6 +7,7 @@ pkg_v1.Package(
     charge: ChargeV1,
     sources: [
         ("vector.hirsel", "vector"),
+        ("embedding.hirsel", "vector"),
         ("distance.hirsel", "vector"),
         ("block.hirsel", "vector"),
         ("ivf.hirsel", "vector"),
@@ -20,6 +21,7 @@ pkg_v1.Package(
         sources: [
             ("merge_law.hirsel", "vector"),
             ("tests.hirsel", "tests"),
+            ("tests-embedding.hirsel", "tests"),
             ("tests-charges.hirsel", "tests"),
             ("tests-tail.hirsel", "tests"),
             ("tests-shapes.hirsel", "tests"),
@@ -27,6 +29,10 @@ pkg_v1.Package(
         root_limit: Some(67108864),
         grants: [Clock, Random, Tasks],
         runs: [
+            (
+                "hirsel.ai/vector@1/tests/visible_embeddings",
+                TestRun(root_limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")]))),
+            ),
             ("hirsel.ai/vector@1/tests/ivf_power_cut", TestRun(root_limit: Some(268435456))),
             (
                 "hirsel.ai/vector@1/tests/ivf_tiered_source",

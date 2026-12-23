@@ -1,0 +1,157 @@
+pub type Normalization: codec + send = Raw | Unit
+
+pub type Space: codec + send {
+    model: String,
+    revision: String,
+    dimensions: u64,
+    normalization: Normalization,
+    distance: Metric
+}
+
+pub type Embedding: codec + send {
+    space: Space,
+    values: List[f64]
+}
+
+pub type Stored: codec + send {
+    source_revision: u64,
+    embedding: Embedding
+}
+
+pub type Install = Installed | Stale | Invalid
+
+pub type EmbeddingError = Store(store.Error) | Mismatch | NonFinite
+
+pub type Neighbor[K] {
+    key: K,
+    score: f64
+}
+
+fn compatible(space: Space, e: Embedding) -> bool {
+    if space.model == ""
+        || space.revision == ""
+        || space.dimensions == 0
+        || space.model != e.space.model
+        || space.revision != e.space.revision
+        || space.dimensions != e.space.dimensions
+        || space.dimensions != list.len(e.values) {
+        return false
+    }
+    match (space.distance, e.space.distance) {
+        (Dot, Dot) | (L2, L2) => {},
+        _ => return false,
+    }
+    let unit = match (space.normalization, e.space.normalization) {
+        (Unit, Unit) => true,
+        (Raw, Raw) => false,
+        _ => return false,
+    }
+    let mut norm = 0.0f64
+    for value in e.values {
+        if !std.float.is_finite(value) {
+            return false
+        }
+        if unit {
+            norm += value * value
+        }
+    }
+    !unit || (float.gt(norm, 0.99999) && float.lt(norm, 1.00001))
+}
+
+/// Keep the revision check and the write in the same source transaction.
+/// The caller allocates non-repeating revisions, including after delete.
+pub fn install[K, V](
+    mut tx: store.Tx,
+    table: store.Table[K, V],
+    key: K,
+    space: Space,
+    stored: Stored,
+    revision: scoped fn(V) -> u64,
+    replace: scoped fn(take V, Stored) -> V,
+) -> Result[Install, store.Error] {
+    let Some(take row) = store.fetch(tx, table, key)? else {
+        return Ok(Stale)
+    }
+    if revision(row) != stored.source_revision {
+        return Ok(Stale)
+    }
+    if !compatible(space, stored.embedding) {
+        return Ok(Invalid)
+    }
+    let next = replace(take row, stored)
+    store.put(mut tx, table, key, next)?
+    Ok(Installed)
+}
+
+fn nearer[K](a: (Bytes, Neighbor[K]), b: (Bytes, Neighbor[K])) -> Order {
+    if float.gt(a.1.score, b.1.score) {
+        Less
+    } else if float.lt(a.1.score, b.1.score) {
+        Greater
+    } else {
+        list.compare_bytes(a.0, b.0)
+    }
+}
+
+/// Exact ranking over the caller's authorized keys. The reader can narrow
+/// further by returning None. A stale vector has no rank.
+pub fn query_visible[K, V](
+    tx: store.Tx,
+    table: store.Table[K, V],
+    keys: List[K],
+    space: Space,
+    q: Embedding,
+    k: u64,
+    read: scoped fn(K, V) -> (u64, Option[Stored]),
+) -> Result[List[Neighbor[K]], EmbeddingError] {
+    if !compatible(space, q) {
+        return Error(Mismatch)
+    }
+    let mut seen: std.set.Set[Bytes] = std.set.new()
+    let mut ranked: List[(Bytes, Neighbor[K])] = list.new()
+    for key in keys {
+        let mut raw: Bytes = list.new()
+        std.codec.encode_key(store.key_codec(table), mut raw, key)
+        if !std.set.insert(mut seen, clone(raw)) {
+            continue
+        }
+        let Some(take value) = (store.fetch(tx, table, key) ?=> |e| Store(e)) else {
+            continue
+        }
+        let (current, Some(take stored)) = read(key, value) else {
+            continue
+        }
+        if current != stored.source_revision {
+            continue
+        }
+        if !compatible(space, stored.embedding) {
+            return Error(Mismatch)
+        }
+        let mut total = 0.0f64
+        for i in 0u64 .. space.dimensions {
+            let a = q.values[i]
+            let b = stored.embedding.values[i]
+            match space.distance {
+                Dot => {
+                    total += a * b
+                },
+                L2 => {
+                    total -= (a - b) * (a - b)
+                },
+            }
+        }
+        if !std.float.is_finite(total) {
+            return Error(NonFinite)
+        }
+        list.push(mut ranked, (take raw, Neighbor(key: clone(key), score: total)))
+    }
+    std.list.sort(mut ranked, nearer)
+    let mut out: List[Neighbor[K]] = list.new()
+    for take (_, take hit) in take ranked {
+        if list.len(out) == k {
+            break
+        }
+        list.push(mut out, take hit)
+    }
+    Ok(take out)
+}

@@ -11,6 +11,34 @@ scores its candidates exactly (Store 3.2). Both forms take a prefilter
 bitset that restricts a query to some rows before it scores them
 (Store 3.3).
 
+## Visibility and embedding revisions
+
+Use a separate Store database with its own tables and indexes for each
+tenant. Build and query each IVF image inside that boundary. The bitset
+`Filter` and text `allows` callbacks narrow relevance. They provide no
+access boundary for scores. Other rows can change IVF training and probes.
+
+For finer permissions, pass the distinct source keys authorized for the
+transaction to `vector.query_visible(tx, table, keys, space, q, k, read)`.
+The call deduplicates keys, fetches only those rows, and ranks current
+embeddings exactly by dot product or negative squared L2, then encoded
+key. It uses no shared centroids. The reader returns the current source
+revision and optional `Stored` value. Return `None` to narrow relevance.
+Missing keys and stale embeddings contribute no hit. A different space
+or an invalid vector refuses the query. Timing can vary with other rows.
+
+Store `Stored(source_revision, embedding)` on the source row. An
+`Embedding` carries a list of f64 values and a `Space` with model,
+model revision, dimensions, normalization (`Raw` or `Unit`) and distance
+(`Dot` or `L2`). Unit vectors must have squared length within 0.00001
+of one. Use Unit and Dot for cosine. Call
+`vector.install(mut tx, table, key, space, stored, revision, replace)`
+inside the write transaction. Supply the authoritative space, a revision
+reader and a function replacing just the stored embedding. Advance the
+source revision on every source change, including key reuse after deletion.
+An absent or changed row returns `Stale` without writing. Invalid metadata
+or values return `Invalid`. Deleting the source deletes the embedding.
+
 ## Form A
 
 ### Declaring

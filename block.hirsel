@@ -1,17 +1,22 @@
 // Vectors per block: one Simd[u8, 32] lane per vector.
 const BATCH: u64 = 32
 
+// Whole blocks a stored run holds at most, a power of two.
+const RUN_BLOCKS: u32 = 8
+
 // Code bytes a section aims at.
 const SECTION_BYTES: u64 = 4096
 
 // Each slot's base, f and g as f64 and its popcount as u32.
 const FACTOR_BYTES: u64 = 28
 
-// Up to 32 vectors of one cluster of one generation. Its planes value is the
+// Up to 32 vectors of one cluster of one generation. Its stored bytes are the
 // sign plane, then the columns base, f, g and pop and the end of each slot's
 // key as u32, all little-endian and one element a slot, then the keys end to
 // end. Byte p * 32 + v of the sign plane holds the signs of dimensions
-// 8p .. 8p + 7 of vector v.
+// 8p .. 8p + 7 of vector v. A cluster's whole blocks are stored end to end in
+// runs of RUN_BLOCKS and then of smaller powers of two, and a last block that
+// is not whole alone, so its row count tells its runs.
 type Block {
     signs: Bytes,
     keys: List[Bytes],
@@ -34,13 +39,13 @@ fn empty_block(padded: u64) -> Block {
     )
 }
 
-fn planes_of(b: Block) -> Bytes {
+fn put_block(mut out: Bytes, b: Block) {
     let count = list.len(b.keys)
     let mut held = 0u64
     for key in b.keys {
         held += list.len(key)
     }
-    let mut out: Bytes = list.with_capacity(list.len(b.signs) + count * (FACTOR_BYTES + 4) + held)
+    list.reserve(mut out, list.len(b.signs) + count * (FACTOR_BYTES + 4) + held)
     list.append(mut out, b.signs)
     for x in b.base {
         list.put_word_le(mut out, float.to_bits64(x))
@@ -62,24 +67,28 @@ fn planes_of(b: Block) -> Bytes {
     for key in b.keys {
         list.append(mut out, key)
     }
-    take out
 }
 
-// Whether `raw` is the planes value of a block of `count` slots.
-fn whole_planes(raw: Bytes, padded: u64, count: u64) -> bool {
-    let keys_at = padded / 8 * BATCH + count * (FACTOR_BYTES + 4)
-    if count == 0 || count > BATCH || list.len(raw) < keys_at {
-        return false
+// Where the block of `count` slots that starts at `from` in a run ends, or
+// None when the run does not hold it whole.
+fn block_end(run: Bytes, from: u64, padded: u64, count: u64) -> Option[u64] {
+    let keys_at = from + padded / 8 * BATCH + count * (FACTOR_BYTES + 4)
+    if count == 0 || count > BATCH || list.len(run) < keys_at {
+        return None
     }
-    let end: u32 = list.word_le(raw, keys_at - 4)
-    list.len(raw) == keys_at + int.widen(end)
+    let held: u32 = list.word_le(run, keys_at - 4)
+    let end = keys_at + int.widen(held)
+    if end > list.len(run) {
+        return None
+    }
+    Some(end)
 }
 
 fn f64_at(raw: Bytes, at: u64) -> f64 {
     float.from_bits64(list.word_le(raw, at))
 }
 
-// The key of slot `slot` in a planes value of `count` slots.
+// The key of slot `slot` in a block of `count` slots.
 fn slot_key(raw: Bytes, padded: u64, count: u64, slot: u64) -> View[Bytes] in raw {
     let ends = padded / 8 * BATCH + count * FACTOR_BYTES
     let keys_at = ends + count * 4

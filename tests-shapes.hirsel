@@ -127,17 +127,27 @@ type OldMeta: codec {
     lineage: Option[u32]
 }
 
-type OldTables = (Points, store.Table[(u32, u32, u32), Bytes], store.Table[u32, OldMeta])
+type OldTables = (Points, store.Table[(u32, u32, u32), Bytes], Option[store.Table[u32, OldMeta]])
 
-fn old_layout(mut d: store.Declare) -> Result[OldTables, store.Error] {
+// The tables of layout 3 or 5 that this layout does not have as they were.
+fn old_layout(mut d: store.Declare, layout: u32) -> Result[OldTables, store.Error] {
     let points = plain_points(mut d)?
     let _ = store.projection(mut d, "far")?
     let block_key: std.codec.Key[(u32, u32, u32)] = std.codec.key_of()
     let block: std.codec.Codec[Bytes] = std.codec.of()
+    let name = if layout == 3 {
+        "far.scan_blocks"
+    } else {
+        "far.planes"
+    }
+    let decl = store.declare_table_with(mut d, name, take block_key, take block)?
+    let blocks = store.finish(mut d, take decl)?
+    if layout != 3 {
+        return Ok((points, blocks, None))
+    }
     let meta: std.codec.Codec[OldMeta] = std.codec.of()
-    let blocks = store.declare_table_with(mut d, "far.scan_blocks", take block_key, take block)?
     let gens = store.declare_table_with(mut d, "far.gens", std.codec.key_u32(), take meta)?
-    Ok((points, store.finish(mut d, take blocks)?, store.finish(mut d, take gens)?))
+    Ok((points, blocks, Some(store.finish(mut d, take gens)?)))
 }
 
 fn plain_points(mut d: store.Declare) -> Result[Points, store.Error] {
@@ -162,11 +172,18 @@ fn new_layout(mut db: store.Db, mode: store.Mode) -> Result[(), vector.Error] wa
     Ok(())
 }
 
-/// bug: a Store that holds layout 3 is accepted, so its rows are served from
-/// an index that is empty or misread, or the refusal costs the source rows.
-/// oracle: the two errors a Store written by the layout 3 release gave.
+/// bug: a Store that holds layout 3 or 5 is accepted, so its rows are served
+/// from an index that is empty or misread, or the refusal costs the source
+/// rows.
+/// oracle: the two errors Stores written by those releases gave.
 @test
 fn ivf_old_layout(clock: Clock, random: Random) -> Result[(), ()] waits {
+    refuses_layout(clock, random, 3)
+    refuses_layout(clock, random, 5)
+    Ok(())
+}
+
+fn refuses_layout(clock: Clock, random: Random, layout: u32) waits {
     let mut db = result
         .unwrap(store.memory(
         clock,
@@ -174,7 +191,7 @@ fn ivf_old_layout(clock: Clock, random: Random) -> Result[(), ()] waits {
         store.writer_opening(Memory, 1074790400u64, store.default_settings()),
     ))
     let mut d = result.unwrap(store.declare(db, Migrate))
-    let tables = result.unwrap(old_layout(mut d))
+    let tables = result.unwrap(old_layout(mut d, layout))
     let _ = result.unwrap(store.seal(mut db, take d))
     let _ = result
         .unwrap(store.run(
@@ -184,19 +201,23 @@ fn ivf_old_layout(clock: Clock, random: Random) -> Result[(), ()] waits {
         fn(mut tx, tables) -> Result[(), store.Error] {
             store.put(mut tx, tables.0, 7, four(1, 2, 3, 4))?
             store.put(mut tx, tables.1, (1, 0, 0), list.new())?
-            store.put(mut tx, tables.2, 1, OldMeta(lineage: None))
+            if let Some(gens) = tables.2 {
+                store.put(mut tx, gens, 1, OldMeta(lineage: None))?
+            }
+            Ok(())
         },
     ))
     match new_layout(mut db, Open) {
-        Error(Store(Missing("far.planes"))) => (),
+        Error(Store(Missing("far.runs"))) => (),
         _ => fail("old layout: Open did not name the missing table"),
     }
     match new_layout(mut db, Migrate) {
-        Error(Store(Schema(_))) => (),
-        _ => fail("old layout: Migrate did not refuse the schema"),
+        Error(Store(Schema(_))) if layout == 3 => (),
+        Error(Store(Undeclared("far.planes"))) if layout == 5 => (),
+        _ => fail("old layout: Migrate did not refuse it"),
     }
     let mut again = result.unwrap(store.declare(db, Open))
-    let (points, _, _) = result.unwrap(old_layout(mut again))
+    let (points, _, _) = result.unwrap(old_layout(mut again, layout))
     let _ = result.unwrap(store.seal(mut db, take again))
     let read = result.unwrap(store.reader(db))
     let looked = store.look(
@@ -215,7 +236,6 @@ fn ivf_old_layout(clock: Clock, random: Random) -> Result[(), ()] waits {
         fail("old layout: the refusals lost a source row")
     }
     result.unwrap(store.close(take db))
-    Ok(())
 }
 
 /// bug: rows equal to their centroid, zero rows and queries, or clusters left

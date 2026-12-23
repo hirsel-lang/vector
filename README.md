@@ -117,7 +117,7 @@ Call `vector.declare_ivf(mut d, source, name, metric, code, ordinal, shape)` aft
 trains `clusters` centroids, and every commit that folds rows is bounded at
 `steps`. `dims` of 0, `dims` above 4096 once padded to a power of two (at
 least 8), or 0 clusters are refused with `Shape(shape)`. The call declares
-a projection `name` (its tables are `name.planes`, `.codes`, `.places`,
+a projection `name` (its tables are `name.runs`, `.codes`, `.places`,
 `.fills`, `.gens`, `.centroids` and `.rotated`) and registers its projector. The
 store's head steps it as `store.tend(mut db, limits)` quanta (STORE-SPEC §11.12a), and a
 program without a runner calls `tend` itself until `store.idle(debt)`. A present row writes
@@ -137,30 +137,32 @@ The projector folds the source into immutable generations (STORE-SPEC
   `4096 / dims` rows (at least 1, at most 32). A query scores a row from
   its section and reads only the sections that hold a row it kept.
 
-The IVF layout is 5:
+The IVF layout is 6:
 
 | Table | Key | Value |
 |---|---|---|
-| `name.planes` | generation, cluster, block | sign plane, factors and keys of up to 32 rows |
+| `name.runs` | generation, cluster, first block | up to 8 blocks end to end, each the sign plane, factors and keys of up to 32 rows |
 | `name.codes` | generation, cluster, block, section | the rows' raw codes, end to end |
 | `name.places` | generation, row key | the row's cluster and slot, or a mask |
 | `name.fills` | generation | each non-empty cluster and its row count |
 | `name.gens` | generation | its centroids' id, and the revision of `code`, `dims` and metric it was made with |
 | `name.centroids`, `name.rotated` | id; id, cluster | the centroids, and each one rotated |
 
-A Store that holds layout 3 (`name.scan_blocks`) is refused, and nothing in
-it changes. Under `Open`, `declare_ivf` returns
-`Store(Missing("name.planes"))`. Under `Migrate` it returns
-`Store(Schema(offset))`, because `name.gens` has another row type. To move
-such a Store, read its source rows with a program built on the release that
-wrote it, and put them into a fresh Store. This release cannot read them in
-place: a declaration that leaves the old tables out does not seal
-(`Undeclared`).
+A run holds 8, 4, 2 or 1 full blocks, and a block that is not full is a run
+of its own. As blocks fill, equal runs join, so a block is rewritten at most
+three times after it fills and a cluster of 391 rows is 3 runs. Its row count
+alone tells a query which runs to read.
 
-A Store that holds layout 4 is refused too and stays as it was: it does not
-say which metric its factors are for. `declare_ivf` returns
-`Store(Missing("schema"))` under `Open` and `Store(Schema(offset))` under
-`Migrate`. Move it the same way.
+A Store that holds an older layout is refused, and nothing in it changes:
+
+| Layout | Under `Open`, `declare_ivf` returns | Under `Migrate` |
+|---|---|---|
+| 5 (`name.planes`) | `Store(Missing("name.runs"))` | `store.seal` returns `Undeclared("name.planes")` |
+| 4 (`name.planes`), 3 (`name.scan_blocks`) | `Store(Missing("name.runs"))` | `declare_ivf` returns `Store(Schema(offset))`: `name.gens` has another row type |
+
+To move such a Store, read its source rows with a program built on the
+release that wrote it, and put them into a fresh Store. This release cannot
+read them in place.
 
 A delete is a mask. A merge writes each key's newest row among its
 inputs, read from its stored code, and encodes it again under the output's
@@ -258,7 +260,7 @@ increasing primary key order. The query:
    cluster) pairs, widened by a filter and continued outward while fewer
    than `k` candidates are found ("Filtered plans" below). With `G` live
    generations a query reads `probes` clusters in all, not `G · probes`.
-3. Reads the planes of every cluster the budget is sure to reach with one
+3. Reads the runs of every cluster the budget is sure to reach with one
    `store.fetch_many`.
 4. Until it holds `10 · k` rows, scores every allowed row of a cluster from
    its code. After that it quantizes the rotated query residual to 4 bits,
@@ -299,7 +301,7 @@ the source is demoted while its published image still pins Cold pages
 ### Cost
 
 A query reads the tail's rows, one row of fills a generation, the centroids
-and the planes of the clusters it probes, the code sections of the rows it
+and the runs of the clusters it probes, the code sections of the rows it
 keeps, and the newer generations' places of the rows it would admit. In a
 `run` it records those reads. Its result is approximate: rows outside the
 probed clusters are not seen.
@@ -424,7 +426,7 @@ budget stops with it, never with fewer probes than the plan chose.
   around 16 centres into three live generations of one lineage and
   queries at 4 probes. Each query reads at most 4 clusters in all,
   counted as the distinct (generation, cluster) prefixes of its reads of
-  `far.planes`, and recall@10 against form A is at least 0.95. Code
+  `far.runs`, and recall@10 against form A is at least 0.95. Code
   that spends `probes` per generation reads more than 4.
 - `ivf_drift` trains on 512 rows around 16 centres, then adds 2,048 rows
   around 8 centres with every coordinate in 40 .. 100, all of it on one
@@ -473,9 +475,9 @@ budget stops with it, never with fewer probes than the plan chose.
   must be the brute-force ranking and a query that reads every cluster must
   find at least 95% of the best rows. After the last rebuild the index must
   be read, with recall@10 of at least 0.95 at four probes.
-- `ivf_old_layout` declares form B over layout 3's tables. `Open` and
-  `Migrate` refuse it as they refuse a Store that layout 3 wrote, and the
-  source rows stay readable under the old declaration.
+- `ivf_old_layout` declares form B over layout 3's tables, then
+  layout 5's. `Open` and `Migrate` refuse each as they refuse a Store that
+  layout wrote, and the source rows stay readable under the old declaration.
 - `ivf_power_cut` stops a simulated disk before each write or barrier of a
   fold, merge and checkpoint in turn, cuts its power, and reopens the store.
   Both forms must then return every committed row and no other, before and

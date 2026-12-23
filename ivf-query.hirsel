@@ -483,14 +483,21 @@ fn reads_nearly_all(rows: u64, clusters: u64, k: u64, wide: u64, passing: u64) -
     rows - order.min(rows, order.max(by_probes, by_hits)) <= order.min(RERANK * k, allowed)
 }
 
-// Blocks one read of planes takes at most, past its first cluster.
+// Blocks one read of runs takes at most, past its first cluster.
 const READ_BLOCKS: u64 = 1024
 
 // A block a query has read: its generation's position among the
-// projection's, and the slots it holds.
+// projection's, the block's place there and the slots it holds, its run's
+// position among the runs read, and where it lies in that run.
 type Lot {
     at: u64,
-    count: u64
+    generation: u32,
+    cluster: u32,
+    blk: u32,
+    count: u64,
+    run: u64,
+    from: u64,
+    to: u64
 }
 
 // A slot whose code a query may score, and the most its score can be.
@@ -513,8 +520,8 @@ type Section {
 // Above every score.
 const UNBOUNDED: f64 = 1.0e300
 
-fn planes_at(planes: List[Option[Bytes]], i: u64) -> Result[View[Bytes], Error] in planes {
-    match view planes[i] {
+fn run_at(runs: List[Option[Bytes]], i: u64) -> Result[View[Bytes], Error] in runs {
+    match view runs[i] {
         Some(raw) => Ok(raw),
         None => Error(Store(MigrationFault)),
     }
@@ -529,8 +536,7 @@ fn score_kept[K, V](
     q: Prepared,
     ids: List[u32],
     changed: List[Bytes],
-    planes: List[Option[Bytes]],
-    keys: List[PlanesKey],
+    runs: List[Option[Bytes]],
     lots: List[Lot],
     kept: List[Kept],
     sections: List[Section],
@@ -542,8 +548,8 @@ fn score_kept[K, V](
     let slots = section_slots(v.dims)
     let mut wanted: List[CodesKey] = list.with_capacity(list.len(sections))
     for s in sections {
-        let (generation, cluster, blk) = keys[s.lot]
-        list.push(mut wanted, (generation, cluster, blk, int.narrow(s.part)))
+        let lot = view lots[s.lot]
+        list.push(mut wanted, (lot.generation, lot.cluster, lot.blk, int.narrow(s.part)))
     }
     let codes = store.fetch_many(tx, v.tables.codes, wanted) ?=> |e| Store(e)
     let mut admitted = false
@@ -553,6 +559,7 @@ fn score_kept[K, V](
             return Error(Store(MigrationFault))
         }
         let lot = view lots[s.lot]
+        let block = list.slice(run_at(runs, lot.run)?, lot.from, lot.to)
         for j in s.from .. s.from + s.count {
             let c = view kept[j]
             let bar = bar_of(best)
@@ -571,7 +578,7 @@ fn score_kept[K, V](
                     continue
                 }
             }
-            let key = slot_key(planes_at(planes, s.lot)?, v.padded, lot.count, c.slot)
+            let key = slot_key(block, v.padded, lot.count, c.slot)
             // A tie with the bar changes nothing unless the row is one of the k best.
             if bar == Some(near) && !enters(best, near, key)
                 || holds(changed, key)
@@ -602,8 +609,7 @@ fn score_best[K, V](
     q: Prepared,
     ids: List[u32],
     changed: List[Bytes],
-    planes: List[Option[Bytes]],
-    keys: List[PlanesKey],
+    runs: List[Option[Bytes]],
     lots: List[Lot],
     kept: List[Kept],
     take sections: List[Section],
@@ -649,7 +655,7 @@ fn score_best[K, V](
                 }
             }
         }
-        let _ = score_kept(tx, v, q, ids, changed, planes, keys, lots, kept, round, mut best)?
+        let _ = score_kept(tx, v, q, ids, changed, runs, lots, kept, round, mut best)?
         waiting = take rest
         wanted *= 4
     }
@@ -909,23 +915,39 @@ fn search[K, V](
     let mut hold = 4 * r
     let pick = section_slots(v.dims) != BATCH
     while next < list.len(ranked) && (counted < wide || list.len(best.top) < k) {
-        // The planes of every cluster the budget is certain to reach, in
+        // The runs of every cluster the budget is certain to reach, in
         // one read.
         let from = next
-        let mut keys: List[PlanesKey] = list.new()
+        let mut keys: List[RunKey] = list.new()
         let mut lots: List[Lot] = list.new()
         while next < list.len(ranked)
-            && (next == from || next - from + counted < wide && list.len(keys) < READ_BLOCKS) {
+            && (next == from || next - from + counted < wide && list.len(lots) < READ_BLOCKS) {
             let plan = view plans[ranked[next].plan]
             let cluster = ranked[next].cluster
             let filled = plan.fills[cluster]
+            let mut run_end = 0u32
             for blk in 0u32 .. (filled + 31) / 32 {
-                list.push(mut keys, (plan.id, int.narrow(cluster), blk))
-                list.push(mut lots, Lot(at: plan.at, count: block_count(filled, blk)))
+                if blk == run_end {
+                    list.push(mut keys, (plan.id, int.narrow(cluster), blk))
+                    run_end += run_blocks(filled, blk)
+                }
+                list.push(
+                    mut lots,
+                    Lot(
+                        at: plan.at,
+                        generation: plan.id,
+                        cluster: int.narrow(cluster),
+                        blk: blk,
+                        count: block_count(filled, blk),
+                        run: list.len(keys) - 1,
+                        from: 0,
+                        to: 0,
+                    ),
+                )
             }
             next += 1
         }
-        let planes = store.fetch_many(tx, v.tables.planes, keys) ?=> |e| Store(e)
+        let runs = store.fetch_many(tx, v.tables.runs, keys) ?=> |e| Store(e)
         // Batch-fetch the rotated centroids for every cluster in this read
         // that can reach a full bar and need a 1-bit probe.
         let mut rot_keys: List[(u32, u32)] = list.new()
@@ -1039,11 +1061,23 @@ fn search[K, V](
                         probe = Some(p_val)
                     }
                 }
-                let raw = planes_at(planes, lot)?
+                let run = run_at(runs, lots[lot].run)?
                 let count = lots[lot].count
-                if !whole_planes(raw, v.padded, count) {
+                let start = if lot != 0 && lots[lot - 1].run == lots[lot].run {
+                    lots[lot - 1].to
+                } else {
+                    0u64
+                }
+                let Some(stop) = block_end(run, start, v.padded, count) else {
                     return Error(Store(MigrationFault))
                 }
+                let last_of_run = lot + 1 == end || lots[lot + 1].run != lots[lot].run
+                if last_of_run && stop != list.len(run) {
+                    return Error(Store(MigrationFault))
+                }
+                lots[lot].from = start
+                lots[lot].to = stop
+                let raw = list.slice(run, start, stop)
                 if option.is_some(probe) {
                     scan_block(raw, luts, pairs, mut sums)
                 }
@@ -1246,8 +1280,7 @@ fn search[K, V](
                         prepared,
                         ids,
                         changed,
-                        planes,
-                        keys,
+                        runs,
                         lots,
                         kept,
                         sections,
@@ -1264,8 +1297,7 @@ fn search[K, V](
                         prepared,
                         ids,
                         changed,
-                        planes,
-                        keys,
+                        runs,
                         lots,
                         kept,
                         take sections,
@@ -1281,33 +1313,9 @@ fn search[K, V](
             }
         }
         if prune && pick && option.is_some(bar_of(best)) {
-            score_best(
-                tx,
-                v,
-                prepared,
-                ids,
-                changed,
-                planes,
-                keys,
-                lots,
-                kept,
-                take sections,
-                mut best,
-            )?
+            score_best(tx, v, prepared, ids, changed, runs, lots, kept, take sections, mut best)?
         } else {
-            let _ = score_kept(
-                tx,
-                v,
-                prepared,
-                ids,
-                changed,
-                planes,
-                keys,
-                lots,
-                kept,
-                sections,
-                mut best,
-            )?
+            let _ = score_kept(tx, v, prepared, ids, changed, runs, lots, kept, sections, mut best)?
         }
     }
     hits_of(v, best.top)

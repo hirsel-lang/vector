@@ -208,7 +208,7 @@ fn ivf_code_change(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result
     let _ = settle(mut last, far_last)
     let model = seen_by(rows, true)
     recall_line(far_state(mut last, points_last, near_last, far_last, L2, model, false))
-    let scan = table_id(last, "far.planes")
+    let scan = table_id(last, "far.runs")
     let (_, _, probed) = probed_look(last, near_last, far_last, scan, far_query(0), IVF_PROBES)
     if probed == 0 {
         fail("code change: a rebuilt index is still not read")
@@ -403,8 +403,8 @@ fn play(clock: Clock, random: Random, name: String, moves: List[Move]) waits {
             },
             Few => {
                 let q = part_of(bound.setup.part, far_query(0))
-                let planes = table_id(db, "far.planes")
-                let (_, _, probed) = probed_look(db, bound.near, bound.far, planes, q, IVF_PROBES)
+                let runs = table_id(db, "far.runs")
+                let (_, _, probed) = probed_look(db, bound.near, bound.far, runs, q, IVF_PROBES)
                 if probed == 0 {
                     fail("\(what): the index is not read")
                 }

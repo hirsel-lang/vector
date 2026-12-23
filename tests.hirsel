@@ -618,7 +618,7 @@ fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tier
             .unwrap(store.catalog_entries(result.unwrap(store.reader(disk)), store.snapshot(disk)))
         let mut moved = 0u64
         for entry in catalog {
-            if (entry.name == "far.planes" || entry.name == "far.codes") && entry.rows != 0 {
+            if (entry.name == "far.runs" || entry.name == "far.codes") && entry.rows != 0 {
                 result.unwrap(store.set_residency(mut disk, entry.id, Tiered(compress: true)))
                 moved += 1
             }
@@ -1097,7 +1097,7 @@ fn ivf_global_budget(clock: Clock, random: Random) -> Result[(), ()] waits {
     fold_rows(mut db, points, far, mut model, 0, IVF_ROWS)
     fold_rows(mut db, points, far, mut model, IVF_ROWS, IVF_ROWS / 4)
     fold_rows(mut db, points, far, mut model, IVF_ROWS + IVF_ROWS / 4, IVF_ROWS / 16)
-    let scan = table_id(db, "far.planes")
+    let scan = table_id(db, "far.runs")
     let mut found = 0u64
     for i in 0u64 .. IVF_QUERIES {
         let q = far_query(i)

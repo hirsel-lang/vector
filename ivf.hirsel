@@ -55,8 +55,8 @@ type GenMeta: codec {
 // counted across the cluster's blocks, or a mask over the older generations.
 type Place: codec = At(u32, u32, u32) | Masked
 
-// (generation, cluster, block)
-type PlanesKey = (u32, u32, u32)
+// (generation, cluster, first block)
+type RunKey = (u32, u32, u32)
 
 // (generation, cluster, block, section)
 type CodesKey = (u32, u32, u32, u32)
@@ -65,7 +65,7 @@ type CodesKey = (u32, u32, u32, u32)
 // as its number and its row count in u32 LE. A lineage is its centroids end
 // to end, and `rotated` one rotated centroid halved in i32 LE.
 type IvfTables: shareable + send {
-    planes: store.Table[PlanesKey, Bytes],
+    runs: store.Table[RunKey, Bytes],
     codes: store.Table[CodesKey, Bytes],
     places: store.Table[(u32, Bytes), Place],
     fills: store.Table[u32, Bytes],
@@ -128,10 +128,10 @@ pub fn declare_ivf[K, V](
     }
     let padded = padded_dims(shape.dims)
     let decl = store.projection(mut d, name) ?=> |e| Store(e)
-    let planes: store.Table[
-        PlanesKey,
+    let runs: store.Table[
+        RunKey,
         Bytes,
-    ] = sub_table(mut d, name, ".planes", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
+    ] = sub_table(mut d, name, ".runs", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
     let codes: store.Table[
         CodesKey,
         Bytes,
@@ -157,7 +157,7 @@ pub fn declare_ivf[K, V](
         Bytes,
     ] = sub_table(mut d, name, ".rotated", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
     let tables = IvfTables(
-        planes: take planes,
+        runs: take runs,
         codes: take codes,
         places: take places,
         fills: take fills,
@@ -836,6 +836,18 @@ fn fills_of[K, V](
     Ok(take out)
 }
 
+// The blocks of the run that starts at block `blk` of a cluster of `filled`
+// rows: the most, by powers of two up to RUN_BLOCKS, that are whole, or the
+// last block alone while it fills.
+fn run_blocks(filled: u32, blk: u32) -> u32 {
+    let whole = filled / 32 - blk
+    let mut span = RUN_BLOCKS
+    while span > 1 && span > whole {
+        span /= 2
+    }
+    span
+}
+
 // The slots block `blk` of a cluster of `filled` rows holds.
 fn block_count(filled: u32, blk: u32) -> u64 {
     let rows: u64 = int.widen(filled)
@@ -889,10 +901,10 @@ fn open_block[K, V](
     if held == 0 {
         return Ok(Open(cluster: cluster, block: empty_block(v.padded), codes: list.new()))
     }
-    let Some(raw) = store.fetch(tx, v.tables.planes, (generation, cluster, blk))? else {
+    let Some(raw) = store.fetch(tx, v.tables.runs, (generation, cluster, blk))? else {
         return Error(MigrationFault)
     }
-    if !whole_planes(raw, v.padded, held) {
+    if block_end(raw, 0, v.padded, held) != Some(list.len(raw)) {
         return Error(MigrationFault)
     }
     let mut codes: Bytes = list.new()
@@ -910,6 +922,52 @@ fn open_block[K, V](
         codes = take found
     }
     Ok(Open(cluster: cluster, block: block_of(raw, v.padded, held), codes: take codes))
+}
+
+// Stores block `blk`, now whole, joined with the runs before it that the
+// cluster's next run takes in.
+fn put_run[K, V](
+    mut tx: store.Tx,
+    v: Ivf[K, V],
+    generation: u32,
+    cluster: u32,
+    blk: u32,
+    block: Block,
+) -> Result[(), store.Error] {
+    let mut span = 1u32
+    while span < RUN_BLOCKS && (blk + 1) % (2 * span) == 0 {
+        span *= 2
+    }
+    let start = blk + 1 - span
+    let mut run: Bytes = list.new()
+    let mut at = start
+    while at < blk {
+        span /= 2
+        let key = (generation, cluster, at)
+        let Some(raw) = store.fetch(tx, v.tables.runs, key)? else {
+            return Error(MigrationFault)
+        }
+        let mut end = 0u64
+        for _ in 0u32 .. span {
+            let Some(next) = block_end(raw, end, v.padded, BATCH) else {
+                return Error(MigrationFault)
+            }
+            end = next
+        }
+        if end != list.len(raw) {
+            return Error(MigrationFault)
+        }
+        list.append(mut run, raw)
+        if at != start {
+            let _ = store.delete(mut tx, v.tables.runs, key)?
+        }
+        at += span
+    }
+    if start != blk {
+        let _ = store.delete(mut tx, v.tables.runs, (generation, cluster, blk))?
+    }
+    put_block(mut run, block)
+    store.put(mut tx, v.tables.runs, (generation, cluster, start), take run)
 }
 
 fn append[K, V](
@@ -949,7 +1007,7 @@ fn append[K, V](
     }
     if slot + 1 == BATCH {
         let block = replace(mut w.open[position].block, empty_block(v.padded))
-        store.put(mut tx, v.tables.planes, (w.generation, cluster, blk), planes_of(block))?
+        put_run(mut tx, v, w.generation, cluster, blk, block)?
     }
     Ok(())
 }
@@ -971,7 +1029,9 @@ fn finish[K, V](mut tx: store.Tx, v: Ivf[K, V], take w: Writer) -> Result[(), st
             )?
         }
         if filled % 32 != 0 {
-            store.put(mut tx, v.tables.planes, (w.generation, o.cluster, blk), planes_of(o.block))?
+            let mut raw: Bytes = list.new()
+            put_block(mut raw, o.block)
+            store.put(mut tx, v.tables.runs, (w.generation, o.cluster, blk), take raw)?
         }
     }
     let mut raw: Bytes = list.new()
@@ -1419,7 +1479,7 @@ fn drop_rows[K, V](
 }
 
 // The fold's drop: up to `limits.rows` rows of a retired generation, its
-// places first; then its codes, planes, fills and record, and the lineage
+// places first; then its codes, runs, fills and record, and the lineage
 // it encodes under (trained or inherited) once no other generation does.
 fn ivf_drop[K, V](
     mut tx: store.Tx,
@@ -1431,7 +1491,7 @@ fn ivf_drop[K, V](
     let mut budget = limits.rows
     drop_rows(mut tx, v.tables.places, (g, list.new()), (g + 1, list.new()), mut budget)?
     drop_rows(mut tx, v.tables.codes, (g, 0, 0, 0), (g + 1, 0, 0, 0), mut budget)?
-    drop_rows(mut tx, v.tables.planes, (g, 0, 0), (g + 1, 0, 0), mut budget)?
+    drop_rows(mut tx, v.tables.runs, (g, 0, 0), (g + 1, 0, 0), mut budget)?
     if budget == 0 {
         return Ok(true)
     }

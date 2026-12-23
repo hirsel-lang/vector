@@ -252,8 +252,10 @@ change of `dims` or the metric.
 
 ### Querying
 
-Call `vector.query_ivf(tx, v, query, k, probes, filter)`. It returns the same kind
-of hits as form A: exact scores, nearest first, with equal scores in
+Call `vector.query_ivf(tx, v, query, k, probes, filter)`. `probes` is how many
+clusters it reads. Pass `vector.DEFAULT_PROBES`, which is 16, or your own number
+("Choosing `probes`" below). An index with fewer clusters reads them all. It
+returns the same kind of hits as form A: exact scores, nearest first, with equal scores in
 increasing primary key order. The query:
 
 1. Reads the tail (`store.read_tail`) and scores its present rows exactly.
@@ -328,10 +330,41 @@ A Store opened again from its checkpoint is slower: over 10,000 × 128 rows 1
 probe takes 145–154 µs, 16 take 547–585 µs and 64 take 1,270–1,722 µs. At
 768 dimensions 16 probes then run 4.4 times the instructions.
 
-Recall depends on the data. Over 6,000 × 128 rows in 64 clusters, one probe
-reached 0.999 under `L2` when the rows' centres lay far apart. When the
-centres almost coincided, one probe reached 0.08 and eight 0.39. Measure
-your own with `query_ivf_exact` before choosing `probes`.
+#### Choosing `probes`
+
+`vector.DEFAULT_PROBES` is 16. How many of the true ten nearest rows that finds
+depends on the data:
+
+- On 34,800 SIFT rows (128 dimensions, 256 clusters) it finds 0.97 of them under
+  `L2` and 0.98 under `Dot`.
+- On 100,000 × 128 made-up rows that hardly form groups at all it finds about
+  0.35. If your rows are like that, pass a larger number or call
+  `query_ivf_exact`.
+
+16 was chosen from measurements with at most 256 clusters. More rows alone do not
+add clusters: `Shape` sets how many are trained. But a merge that finds the data
+has changed can split clusters, up to four times that number, and each generation
+not yet merged brings its own. 16 probes then read a smaller share of the index.
+The same 34,800 SIFT rows, found at 16 probes and, in brackets, at 32:
+
+| Clusters | 128 | 256 | 512 | 1,024 |
+|---|---:|---:|---:|---:|
+| `L2` | 0.990 (1.000) | 0.971 (0.995) | 0.931 (0.978) | 0.890 (0.956) |
+| `Dot` | 0.983 (0.997) | 0.983 (0.997) | 0.981 (0.992) | 0.979 (0.994) |
+
+So under `L2` with more than 256 clusters, pass more than 16. Tables with more
+rows and that many clusters are not measured.
+
+Fewer probes are cheaper and find less. On the SIFT rows with 256 clusters:
+
+| Probes | 1 | 4 | 8 | 16 | 32 |
+|---|---:|---:|---:|---:|---:|
+| `L2`, found | 0.465 | 0.775 | 0.901 | 0.971 | 0.995 |
+| `L2`, million instructions | 0.8 | 1.4 | 1.8 | 2.6 | 3.9 |
+| `Dot`, found | 0.536 | 0.906 | 0.956 | 0.983 | 0.997 |
+| `Dot`, million instructions | 0.9 | 1.4 | 1.7 | 2.2 | 3.1 |
+
+To measure your own rows, compare with `query_ivf_exact`.
 
 When tables are tiered, each batch of cold pages is one more attempt of the
 query. With only the index's tables cold, a query of 6,000 × 128 rows took 2

@@ -632,6 +632,10 @@ fn score_best[K, V](
     Ok(())
 }
 
+// The `probes` to give `query_ivf` unless you have measured your own rows.
+// The README says what recall it gives.
+pub const DEFAULT_PROBES: u32 = 16
+
 // The `k` rows nearest `q` among the rows `tx` sees, nearest first, with
 // exact scores; equal scores rank in increasing primary key order, as in
 // form A. One probe budget covers every published generation: each

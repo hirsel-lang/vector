@@ -667,9 +667,9 @@ fn put_lineage[K, V](
             list.push(mut centroid, trained.centroids[c * v.dims + j])
         }
         let turned = rotate(rotation, v.padded, widened(centroid, v.padded))
-        store.put(mut tx, v.tables.rotated, (id, int.narrow(c)), take turned)?
+        store.put(mut tx, v.tables.rotated, (id, int.narrow(c)), turned)?
     }
-    store.put(mut tx, v.tables.lineages, id, take trained)
+    store.put(mut tx, v.tables.lineages, id, trained)
 }
 
 fn key_bytes[K, V](v: Ivf[K, V], key: K) -> Bytes {
@@ -738,7 +738,7 @@ fn append[K, V](
     list.push(mut block.base, base)
     list.push(mut block.f, f)
     list.push(mut block.g, g)
-    store.put(mut tx, v.tables.scan, block_key, take block)?
+    store.put(mut tx, v.tables.scan, block_key, block)?
     let part: u32 = int.narrow(at / refinement_slots(v.padded))
     let refine_key = (generation, cluster, blk, part)
     let mut refinement = match store.fetch(tx, v.tables.refine, refine_key)? {
@@ -747,7 +747,7 @@ fn append[K, V](
     }
     list.put_word_le(mut refinement, float.to_bits64(h))
     list.append(mut refinement, ex)
-    store.put(mut tx, v.tables.refine, refine_key, take refinement)?
+    store.put(mut tx, v.tables.refine, refine_key, refinement)?
     store.put(mut tx, v.tables.fill, (generation, cluster), filled + 1)?
     store.put(mut tx, v.tables.mentions, (generation, key), At(take raw))
 }

@@ -441,7 +441,7 @@ pub fn query_ivf[K, V](
             tx,
             v.decl,
             v.source,
-            take resume,
+            resume,
             store.Limits(rows: READ_ROWS, byte_limit: READ_BYTES, postings: 4096),
         )
             ?=> |e| Store(e)

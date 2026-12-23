@@ -200,7 +200,7 @@ pub fn ivf_name[K, V](v: Ivf[K, V]) -> String {
     clone(v.name)
 }
 
-// ---- The rotation: three rounds of random signs and a Walsh-Hadamard
+// The rotation: three rounds of random signs and a Walsh-Hadamard
 // transform, in integers. Unnormalized, so each round scales the squared
 // norm by `padded` exactly.
 fn rotation_signs(padded: u64) -> List[i64] {
@@ -414,7 +414,6 @@ fn widened(v: List[i8], padded: u64) -> List[i64] {
     take out
 }
 
-// ---- Lineages and the encoder.
 // A trained centroid set, its centroids end to end.
 type Trained {
     id: Option[u32],
@@ -1118,7 +1117,7 @@ fn ivf_apply[K, V](
     Ok(())
 }
 
-// ---- Re-clustering at merge. A merge from the oldest generation folds
+// Re-clustering at merge: a merge from the oldest generation folds
 // the whole index, so its output is where a lineage the data has drifted
 // from is rebuilt: a cluster whose share of a sample of the inputs' rows
 // puts it above twice the target fill is split by 2-means, and one below a

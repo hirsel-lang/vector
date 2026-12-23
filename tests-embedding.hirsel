@@ -128,7 +128,7 @@ fn visible_embeddings(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Res
         fail("ingest did not commit")
     }
     // Spread the rows over many leaves, then read each range on a fresh
-    // reopen. A miss in a later group used to rescore every earlier row.
+    // reopen. A miss in a later group must not rescore every earlier row.
     for block in 0u64 .. 16 {
         let Committed(
             _,

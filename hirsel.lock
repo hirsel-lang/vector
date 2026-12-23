@@ -23,7 +23,7 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/vector@1", LockRow(
             kind: Member(
-                version: "1.0.2",
+                version: "1.0.3",
                 dir: ".",
             ),
             edges: ["std@1", "store@1"],

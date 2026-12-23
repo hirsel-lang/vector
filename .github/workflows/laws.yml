@@ -45,4 +45,6 @@ jobs:
         hirsel.ai/vector@1/tests/ivf_tiered_blocks
         hirsel.ai/vector@1/tests/ivf_tiered_source
         hirsel.ai/vector@1/tests/prefilter
-      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 22}'
+        hirsel.ai/vector@1/tests/quantized_quality
+        hirsel.ai/vector@1/tests/visible_embeddings
+      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 24}'

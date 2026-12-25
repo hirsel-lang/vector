@@ -1,0 +1,788 @@
+// Contiguous block-packed Form A vector index: stores up to 128 fixed-stride
+// i8 vectors per B-tree row (slab) alongside a compact key table and a 128-bit
+// active/tombstone mask, plus an O(1) key -> (slab_id, slot) location map.
+// Queries stream straight through contiguous SIMD payloads via store.visit_range
+// + store.row_bytes with zero per-vector B-tree cursor overhead and decode keys
+// only for the final top-k winners (or prefilter checks).
+
+const SLAB_HDR: u64 = 24
+
+const SLAB_MAX_CAP: u64 = 128
+
+const SLAB_TARGET_BYTES: u64 = 16384
+
+const SLAB_META_KEY: u8 = 0u8
+
+fn slab_cap(dims: u64) -> u64 {
+    order.max(order.min(SLAB_TARGET_BYTES / dims, SLAB_MAX_CAP), 1)
+}
+
+pub opaque type Flat[K]: shareable + send {
+    slabs: store.Table[u32, Bytes],
+    locs: store.Table[K, u64],
+    meta: store.Table[u8, Bytes],
+    metric: Metric,
+    dims: u64,
+    cap: u64,
+    ordinal: StaticFn[fn(K) -> u64]
+}
+
+// Declares a block-packed Form A index using the key type's default key codec.
+pub fn declare_flat[K: key](
+    mut d: store.Declare,
+    name: String,
+    dims: u64,
+    metric: Metric,
+    ordinal: StaticFn[fn(K) -> u64],
+) -> Result[Flat[K], Error] {
+    declare_flat_with(mut d, name, std.codec.key_of(), dims, metric, ordinal)
+}
+
+// Declares a block-packed Form A index with an explicit key codec.
+pub fn declare_flat_with[K](
+    mut d: store.Declare,
+    name: String,
+    take key: std.codec.Key[K],
+    dims: u64,
+    metric: Metric,
+    ordinal: StaticFn[fn(K) -> u64],
+) -> Result[Flat[K], Error] {
+    if dims == 0 || dims > 4194304 {
+        return Error(Shape(Shape(dims: dims, clusters: 1, steps: 0)))
+    }
+    let slabs: store.Table[
+        u32,
+        Bytes,
+    ] = sub_table(mut d, name, ".slabs", std.codec.key_u32(), std.codec.of()) ?=> |e| Store(e)
+    let locs: store.Table[
+        K,
+        u64,
+    ] = sub_table(mut d, name, ".locs", take key, std.codec.of()) ?=> |e| Store(e)
+    let meta: store.Table[
+        u8,
+        Bytes,
+    ] = sub_table(mut d, name, ".meta", std.codec.key_of(), std.codec.of()) ?=> |e| Store(e)
+    Ok(Flat(
+        slabs: take slabs,
+        locs: take locs,
+        meta: take meta,
+        metric: metric,
+        dims: dims,
+        cap: slab_cap(dims),
+        ordinal: ordinal,
+    ))
+}
+
+pub fn flat_dims[K](f: Flat[K]) -> u64 {
+    f.dims
+}
+
+pub fn flat_metric[K](f: Flat[K]) -> Metric {
+    f.metric
+}
+
+type FlatMeta {
+    next_slab: u32,
+    free_slabs: List[u32]
+}
+
+fn load_flat_meta[K](tx: store.Tx, f: Flat[K]) -> Result[FlatMeta, store.Error] {
+    let Some(raw) = store.fetch(tx, f.meta, SLAB_META_KEY)? else {
+        return Ok(FlatMeta(next_slab: 0, free_slabs: list.new()))
+    }
+    if list.len(raw) < 8 {
+        return Error(MigrationFault)
+    }
+    let next_slab: u32 = list.word_le(raw, 0)
+    let count: u32 = list.word_le(raw, 4)
+    let n: u64 = int.widen(count)
+    if list.len(raw) != 8 + n * 4 {
+        return Error(MigrationFault)
+    }
+    let mut free_slabs: List[u32] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut free_slabs, (list.word_le(raw, 8 + i * 4) : u32))
+    }
+    Ok(FlatMeta(next_slab: next_slab, free_slabs: take free_slabs))
+}
+
+fn save_flat_meta[K](mut tx: store.Tx, f: Flat[K], meta: FlatMeta) -> Result[(), store.Error] {
+    let n = list.len(meta.free_slabs)
+    let mut raw: Bytes = list.with_capacity(8 + n * 4)
+    list.put_word_le(mut raw, meta.next_slab)
+    list.put_word_le(mut raw, (int.narrow(n) : u32))
+    for id in meta.free_slabs {
+        list.put_word_le(mut raw, id)
+    }
+    store.put(mut tx, f.meta, SLAB_META_KEY, raw)
+}
+
+fn flat_key_bytes[K](f: Flat[K], key: K) -> Bytes {
+    let mut out: Bytes = list.new()
+    std.codec.encode_key(store.key_codec(f.locs), mut out, key)
+    take out
+}
+
+fn pack_loc(slab_id: u32, slot: u64) -> u64 {
+    (int.widen(slab_id) << 8) | slot
+}
+
+fn unpack_slab_id(loc: u64) -> u32 {
+    int.narrow(loc >> 8)
+}
+
+fn unpack_slot(loc: u64) -> u64 {
+    loc & 255
+}
+
+fn slab_key(raw: Bytes, ends_at: u64, keys_at: u64, slot: u64) -> View[Bytes] in raw {
+    let from: u32 = if slot == 0 {
+        0u32
+    } else {
+        list.word_le(raw, ends_at + slot * 4 - 4)
+    }
+    let to: u32 = list.word_le(raw, ends_at + slot * 4)
+    list.slice(raw, keys_at + int.widen(from), keys_at + int.widen(to))
+}
+
+// Mutable in-memory representation of a single slab during writes/batches.
+type SlabBuf {
+    dims: u64,
+    used: u64,
+    active_lo: u64,
+    active_hi: u64,
+    vectors: Bytes,
+    keys: List[Bytes]
+}
+
+fn empty_slab(dims: u64) -> SlabBuf {
+    SlabBuf(dims: dims, used: 0, active_lo: 0, active_hi: 0, vectors: list.new(), keys: list.new())
+}
+
+fn decode_slab(raw: Bytes, dims: u64) -> Result[SlabBuf, store.Error] {
+    if list.len(raw) < SLAB_HDR {
+        return Error(MigrationFault)
+    }
+    let stored_dims: u32 = list.word_le(raw, 0)
+    let stored_used: u32 = list.word_le(raw, 4)
+    let active_lo: u64 = list.word_le(raw, 8)
+    let active_hi: u64 = list.word_le(raw, 16)
+    let used: u64 = int.widen(stored_used)
+    if int.widen(stored_dims) != dims || used > SLAB_MAX_CAP {
+        return Error(MigrationFault)
+    }
+    let vec_bytes = used * dims
+    let ends_at = SLAB_HDR + vec_bytes
+    let keys_at = ends_at + used * 4
+    if list.len(raw) < keys_at {
+        return Error(MigrationFault)
+    }
+    if used != 0 {
+        let held: u32 = list.word_le(raw, keys_at - 4)
+        if keys_at + int.widen(held) != list.len(raw) {
+            return Error(MigrationFault)
+        }
+    } else if list.len(raw) != SLAB_HDR {
+        return Error(MigrationFault)
+    }
+    let mut vectors: Bytes = list.with_capacity(vec_bytes)
+    list.append(mut vectors, list.slice(raw, SLAB_HDR, ends_at))
+    let mut keys: List[Bytes] = list.with_capacity(used)
+    for slot in 0u64 .. used {
+        list.push(mut keys, clone(slab_key(raw, ends_at, keys_at, slot)))
+    }
+    Ok(SlabBuf(
+        dims: dims,
+        used: used,
+        active_lo: active_lo,
+        active_hi: active_hi,
+        vectors: take vectors,
+        keys: take keys,
+    ))
+}
+
+fn encode_slab(s: SlabBuf) -> Bytes {
+    let mut key_total = 0u64
+    for key in s.keys {
+        key_total += list.len(key)
+    }
+    let mut out: Bytes = list.with_capacity(SLAB_HDR + list.len(s.vectors) + s.used * 4 + key_total)
+    list.put_word_le(mut out, (int.narrow(s.dims) : u32))
+    list.put_word_le(mut out, (int.narrow(s.used) : u32))
+    list.put_word_le(mut out, s.active_lo)
+    list.put_word_le(mut out, s.active_hi)
+    list.append(mut out, s.vectors)
+    let mut end = 0u32
+    for key in s.keys {
+        end += int.narrow(list.len(key))
+        list.put_word_le(mut out, end)
+    }
+    for key in s.keys {
+        list.append(mut out, key)
+    }
+    take out
+}
+
+fn slab_set_bit(mut s: SlabBuf, slot: u64) {
+    if slot < 64 {
+        s.active_lo = s.active_lo | (1u64 << int.narrow(slot))
+    } else {
+        s.active_hi = s.active_hi | (1u64 << int.narrow(slot - 64))
+    }
+}
+
+fn slab_clear_bit(mut s: SlabBuf, slot: u64) {
+    if slot < 64 {
+        s.active_lo = s.active_lo & (18446744073709551615u64 ^ (1u64 << int.narrow(slot)))
+    } else {
+        s.active_hi = s.active_hi & (18446744073709551615u64 ^ (1u64 << int.narrow(slot - 64)))
+    }
+}
+
+fn slab_is_empty(s: SlabBuf) -> bool {
+    s.active_lo == 0 && s.active_hi == 0
+}
+
+fn slab_find_dead(s: SlabBuf) -> Option[u64] {
+    let lo_slots = order.min(s.used, 64)
+    if lo_slots != 0 {
+        let lo_mask = if lo_slots == 64 {
+            18446744073709551615u64
+        } else {
+            (1u64 << int.narrow(lo_slots)) - 1
+        }
+        let dead_lo = lo_mask & (s.active_lo ^ lo_mask)
+        if dead_lo != 0 {
+            return Some(int.widen(int.trailing_zeros(dead_lo)))
+        }
+    }
+    if s.used > 64 {
+        let hi_slots = s.used - 64
+        let hi_mask = if hi_slots == 64 {
+            18446744073709551615u64
+        } else {
+            (1u64 << int.narrow(hi_slots)) - 1
+        }
+        let dead_hi = hi_mask & (s.active_hi ^ hi_mask)
+        if dead_hi != 0 {
+            return Some(64 + int.widen(int.trailing_zeros(dead_hi)))
+        }
+    }
+    None
+}
+
+fn slab_has_space(s: SlabBuf, cap: u64) -> bool {
+    s.used < cap || option.is_some(slab_find_dead(s))
+}
+
+fn slab_overwrite(mut s: SlabBuf, slot: u64, code: List[i8]) {
+    let base = slot * s.dims
+    for j in 0u64 .. s.dims {
+        s.vectors[base + j] = int.truncate(code[j])
+    }
+}
+
+fn slab_insert(mut s: SlabBuf, cap: u64, take key_raw: Bytes, code: List[i8]) -> Option[u64] {
+    if let Some(slot) = slab_find_dead(s) {
+        slab_overwrite(mut s, slot, code)
+        s.keys[slot] = take key_raw
+        slab_set_bit(mut s, slot)
+        return Some(slot)
+    }
+    if s.used >= cap {
+        return None
+    }
+    let slot = s.used
+    push_code(mut s.vectors, code)
+    list.push(mut s.keys, take key_raw)
+    s.used += 1
+    slab_set_bit(mut s, slot)
+    Some(slot)
+}
+
+fn remove_free_slab(mut free_slabs: List[u32], slab_id: u32) {
+    let mut i = 0u64
+    while i < list.len(free_slabs) {
+        if free_slabs[i] == slab_id {
+            let _ = std.list.remove(mut free_slabs, i)
+            return
+        }
+        i += 1
+    }
+}
+
+fn add_free_slab(mut free_slabs: List[u32], slab_id: u32) {
+    for held in free_slabs {
+        if held == slab_id {
+            return
+        }
+    }
+    list.push(mut free_slabs, slab_id)
+}
+
+// Inserts or overwrites one vector in the caller's transaction (O(1) point
+// overwrite in place; automatic dead-slot reuse on insert).
+pub fn flat_put[K](mut tx: store.Tx, f: Flat[K], key: K, code: List[i8]) -> Result[(), Error] {
+    if list.len(code) != f.dims {
+        return Error(Dimensions(f.dims, list.len(code)))
+    }
+    if let Some(loc) = store.fetch(tx, f.locs, key) ?=> |e| Store(e) {
+        let slab_id = unpack_slab_id(loc)
+        let slot = unpack_slot(loc)
+        let Some(take raw) = store.fetch(tx, f.slabs, slab_id) ?=> |e| Store(e) else {
+            return Error(Store(MigrationFault))
+        }
+        let mut raw_mut = take raw
+        let base = SLAB_HDR + slot * f.dims
+        if list.len(raw_mut) < base + f.dims {
+            return Error(Store(MigrationFault))
+        }
+        for j in 0u64 .. f.dims {
+            raw_mut[base + j] = int.truncate(code[j])
+        }
+        store.put(mut tx, f.slabs, slab_id, raw_mut) ?=> |e| Store(e)
+        return Ok(())
+    }
+    let mut meta = load_flat_meta(tx, f) ?=> |e| Store(e)
+    let key_raw = flat_key_bytes(f, key)
+    let mut target_id: Option[u32] = None
+    let mut target_slab = empty_slab(f.dims)
+    while let Some(cand) = list.pop(mut meta.free_slabs) {
+        let Some(raw) = store.fetch(tx, f.slabs, cand) ?=> |e| Store(e) else {
+            continue
+        }
+        let decoded = decode_slab(raw, f.dims) ?=> |e| Store(e)
+        if slab_has_space(decoded, f.cap) {
+            target_id = Some(cand)
+            target_slab = take decoded
+            break
+        }
+    }
+    let slab_id = match target_id {
+        Some(id) => id,
+        None => {
+            let id = meta.next_slab
+            meta.next_slab += 1
+            id
+        },
+    }
+    let Some(slot) = slab_insert(mut target_slab, f.cap, take key_raw, code) else {
+        return Error(Store(MigrationFault))
+    }
+    if slab_has_space(target_slab, f.cap) {
+        list.push(mut meta.free_slabs, slab_id)
+    }
+    store.put(mut tx, f.slabs, slab_id, encode_slab(target_slab)) ?=> |e| Store(e)
+    store.put(mut tx, f.locs, key, pack_loc(slab_id, slot)) ?=> |e| Store(e)
+    save_flat_meta(mut tx, f, meta) ?=> |e| Store(e)
+    Ok(())
+}
+
+fn load_cached_slab[K](
+    tx: store.Tx,
+    f: Flat[K],
+    mut cache: Map[u32, SlabBuf],
+    slab_id: u32,
+) -> Result[Option[SlabBuf], store.Error] {
+    if let Some(take existing) = map.remove(mut cache, slab_id) {
+        return Ok(Some(take existing))
+    }
+    let Some(raw) = store.fetch(tx, f.slabs, slab_id)? else {
+        return Ok(None)
+    }
+    Ok(Some(decode_slab(raw, f.dims)?))
+}
+
+// Batched insert/overwrite: mutates each touched slab once in memory and
+// flushes every modified slab with a single store.put.
+pub fn flat_put_many[K](
+    mut tx: store.Tx,
+    f: Flat[K],
+    rows: List[(K, List[i8])],
+) -> Result[(), Error] {
+    for (_, code) in rows {
+        if list.len(code) != f.dims {
+            return Error(Dimensions(f.dims, list.len(code)))
+        }
+    }
+    if list.len(rows) == 0 {
+        return Ok(())
+    }
+    let mut meta = load_flat_meta(tx, f) ?=> |e| Store(e)
+    let mut cache: Map[u32, SlabBuf] = map.new()
+    let mut meta_dirty = false
+    for (key, code) in rows {
+        if let Some(loc) = store.fetch(tx, f.locs, key) ?=> |e| Store(e) {
+            let slab_id = unpack_slab_id(loc)
+            let slot = unpack_slot(loc)
+            let Some(mut slab) = load_cached_slab(tx, f, mut cache, slab_id) ?=> |e| Store(e) else {
+                return Error(Store(MigrationFault))
+            }
+            if slot >= slab.used {
+                return Error(Store(MigrationFault))
+            }
+            slab_overwrite(mut slab, slot, code)
+            let _ = map.insert(mut cache, slab_id, take slab)
+            continue
+        }
+        meta_dirty = true
+        let key_raw = flat_key_bytes(f, key)
+        let mut target_id: Option[u32] = None
+        let mut target_slab = empty_slab(f.dims)
+        while let Some(cand) = list.pop(mut meta.free_slabs) {
+            let Some(decoded) = load_cached_slab(tx, f, mut cache, cand) ?=> |e| Store(e) else {
+                continue
+            }
+            if slab_has_space(decoded, f.cap) {
+                target_id = Some(cand)
+                target_slab = take decoded
+                break
+            }
+            let _ = map.insert(mut cache, cand, take decoded)
+        }
+        let slab_id = match target_id {
+            Some(id) => id,
+            None => {
+                let id = meta.next_slab
+                meta.next_slab += 1
+                id
+            },
+        }
+        let Some(slot) = slab_insert(mut target_slab, f.cap, take key_raw, code) else {
+            return Error(Store(MigrationFault))
+        }
+        if slab_has_space(target_slab, f.cap) {
+            list.push(mut meta.free_slabs, slab_id)
+        }
+        let _ = map.insert(mut cache, slab_id, take target_slab)
+        store.put(mut tx, f.locs, key, pack_loc(slab_id, slot)) ?=> |e| Store(e)
+    }
+    let mut dirty_ids: List[u32] = list.new()
+    for (id, _) in cache {
+        list.push(mut dirty_ids, id)
+    }
+    list.sort_ordered(mut dirty_ids)
+    for id in dirty_ids {
+        if let Some(take slab) = map.remove(mut cache, id) {
+            store.put(mut tx, f.slabs, id, encode_slab(slab)) ?=> |e| Store(e)
+        }
+    }
+    if meta_dirty {
+        save_flat_meta(mut tx, f, meta) ?=> |e| Store(e)
+    }
+    Ok(())
+}
+
+// Deletes one vector in O(1), deleting its slab row immediately if the slab
+// becomes empty.
+pub fn flat_delete[K](mut tx: store.Tx, f: Flat[K], key: K) -> Result[bool, Error] {
+    let Some(loc) = store.fetch(tx, f.locs, key) ?=> |e| Store(e) else {
+        return Ok(false)
+    }
+    let _ = store.delete(mut tx, f.locs, key) ?=> |e| Store(e)
+    let slab_id = unpack_slab_id(loc)
+    let slot = unpack_slot(loc)
+    let Some(raw) = store.fetch(tx, f.slabs, slab_id) ?=> |e| Store(e) else {
+        return Error(Store(MigrationFault))
+    }
+    let mut slab = decode_slab(raw, f.dims) ?=> |e| Store(e)
+    if slot >= slab.used {
+        return Error(Store(MigrationFault))
+    }
+    slab_clear_bit(mut slab, slot)
+    let mut meta = load_flat_meta(tx, f) ?=> |e| Store(e)
+    if slab_is_empty(slab) {
+        let _ = store.delete(mut tx, f.slabs, slab_id) ?=> |e| Store(e)
+        remove_free_slab(mut meta.free_slabs, slab_id)
+    } else {
+        store.put(mut tx, f.slabs, slab_id, encode_slab(slab)) ?=> |e| Store(e)
+        add_free_slab(mut meta.free_slabs, slab_id)
+    }
+    save_flat_meta(mut tx, f, meta) ?=> |e| Store(e)
+    Ok(true)
+}
+
+// Batched delete: returns the number of keys actually removed.
+pub fn flat_delete_many[K](mut tx: store.Tx, f: Flat[K], keys: List[K]) -> Result[u64, Error] {
+    if list.len(keys) == 0 {
+        return Ok(0)
+    }
+    let mut meta = load_flat_meta(tx, f) ?=> |e| Store(e)
+    let mut cache: Map[u32, SlabBuf] = map.new()
+    let mut deleted = 0u64
+    for key in keys {
+        let Some(loc) = store.fetch(tx, f.locs, key) ?=> |e| Store(e) else {
+            continue
+        }
+        let _ = store.delete(mut tx, f.locs, key) ?=> |e| Store(e)
+        let slab_id = unpack_slab_id(loc)
+        let slot = unpack_slot(loc)
+        let Some(mut slab) = load_cached_slab(tx, f, mut cache, slab_id) ?=> |e| Store(e) else {
+            return Error(Store(MigrationFault))
+        }
+        if slot >= slab.used {
+            return Error(Store(MigrationFault))
+        }
+        slab_clear_bit(mut slab, slot)
+        let _ = map.insert(mut cache, slab_id, take slab)
+        deleted += 1
+    }
+    if deleted == 0 {
+        return Ok(0)
+    }
+    let mut dirty_ids: List[u32] = list.new()
+    for (id, _) in cache {
+        list.push(mut dirty_ids, id)
+    }
+    list.sort_ordered(mut dirty_ids)
+    for id in dirty_ids {
+        if let Some(take slab) = map.remove(mut cache, id) {
+            if slab_is_empty(slab) {
+                let _ = store.delete(mut tx, f.slabs, id) ?=> |e| Store(e)
+                remove_free_slab(mut meta.free_slabs, id)
+            } else {
+                store.put(mut tx, f.slabs, id, encode_slab(slab)) ?=> |e| Store(e)
+                add_free_slab(mut meta.free_slabs, id)
+            }
+        }
+    }
+    save_flat_meta(mut tx, f, meta) ?=> |e| Store(e)
+    Ok(deleted)
+}
+
+// Point lookup of a stored vector by primary key.
+pub fn flat_get[K](tx: store.Tx, f: Flat[K], key: K) -> Result[Option[List[i8]], Error] {
+    let Some(loc) = store.fetch(tx, f.locs, key) ?=> |e| Store(e) else {
+        return Ok(None)
+    }
+    let slab_id = unpack_slab_id(loc)
+    let slot = unpack_slot(loc)
+    let Some(raw) = store.fetch(tx, f.slabs, slab_id) ?=> |e| Store(e) else {
+        return Error(Store(MigrationFault))
+    }
+    let base = SLAB_HDR + slot * f.dims
+    if list.len(raw) < base + f.dims {
+        return Error(Store(MigrationFault))
+    }
+    Ok(Some(signed_code(list.slice(raw, base, base + f.dims))))
+}
+
+// Re-packs all live vectors into dense, tombstone-free contiguous slabs and
+// returns the resulting slab count.
+pub fn flat_compact[K](mut tx: store.Tx, f: Flat[K]) -> Result[u64, Error] {
+    let mut old_ids: List[u32] = list.new()
+    let mut live_keys: List[Bytes] = list.new()
+    let mut live_vecs: Bytes = list.new()
+    {
+        let mut cursor = store.range(tx, f.slabs, Unbounded, Unbounded) ?=> |e| Store(e)
+        while let Some((slab_id, raw)) = (store.next_in(tx, mut cursor) ?=> |e| Store(e)) {
+            list.push(mut old_ids, slab_id)
+            let s = decode_slab(raw, f.dims) ?=> |e| Store(e)
+            for slot in 0u64 .. s.used {
+                let alive = if slot < 64 {
+                    (s.active_lo >> int.narrow(slot)) & 1 != 0
+                } else {
+                    (s.active_hi >> int.narrow(slot - 64)) & 1 != 0
+                }
+                if alive {
+                    list.push(mut live_keys, clone(s.keys[slot]))
+                    list.append(
+                        mut live_vecs,
+                        list.slice(s.vectors, slot * f.dims, (slot + 1) * f.dims),
+                    )
+                }
+            }
+        }
+    }
+    for id in old_ids {
+        let _ = store.delete(mut tx, f.slabs, id) ?=> |e| Store(e)
+    }
+    let total = list.len(live_keys)
+    let mut next_slab = 0u32
+    let mut free_slabs: List[u32] = list.new()
+    let mut i = 0u64
+    while i < total {
+        let count = order.min(f.cap, total - i)
+        let mut slab = empty_slab(f.dims)
+        slab.used = count
+        list.append(mut slab.vectors, list.slice(live_vecs, i * f.dims, (i + count) * f.dims))
+        for slot in 0u64 .. count {
+            let key_raw = clone(live_keys[i + slot])
+            let decoded = std.codec.decode_key(store.key_codec(f.locs), key_raw)
+                ?=> |e| {
+                    Store(Decode(e))
+                }
+            store.put(mut tx, f.locs, decoded, pack_loc(next_slab, slot)) ?=> |e| Store(e)
+            list.push(mut slab.keys, take key_raw)
+            slab_set_bit(mut slab, slot)
+        }
+        store.put(mut tx, f.slabs, next_slab, encode_slab(slab)) ?=> |e| Store(e)
+        if count < f.cap {
+            list.push(mut free_slabs, next_slab)
+        }
+        next_slab += 1
+        i += count
+    }
+    save_flat_meta(mut tx, f, FlatMeta(next_slab: next_slab, free_slabs: take free_slabs))
+        ?=> |e| Store(e)
+    Ok(int.widen(next_slab))
+}
+
+fn flat_admit(mut best: List[Cand], k: u64, score: i64, key: Bytes) {
+    let count = list.len(best)
+    if count == k && !ranks_before(score, key, best[count - 1]) {
+        return
+    }
+    let mut lo = 0u64
+    let mut hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ranks_before(score, key, best[mid]) {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    std.list.insert(mut best, lo, Cand(key: clone(key), score: score))
+    if list.len(best) > k {
+        list.truncate(mut best, k)
+    }
+}
+
+fn scan_slab_mask[K](
+    f: Flat[K],
+    prepared: Prepared,
+    raw: Bytes,
+    ends_at: u64,
+    keys_at: u64,
+    mask_in: u64,
+    slot_base: u64,
+    k: u64,
+    filter: Filter,
+    mut best: List[Cand],
+) -> Result[(), Error] {
+    let dims = f.dims
+    let mut mask = mask_in
+    match filter {
+        Every => {
+            while mask != 0 {
+                let slot = slot_base + int.widen(int.trailing_zeros(mask))
+                mask = mask & (mask - 1)
+                let s = score_prepared_at(prepared, raw, SLAB_HDR + slot * dims)
+                let count = list.len(best)
+                if count == k && best[count - 1].score > s {
+                    continue
+                }
+                let key = slab_key(raw, ends_at, keys_at, slot)
+                flat_admit(mut best, k, s, key)
+            }
+        },
+        Only(_) => {
+            while mask != 0 {
+                let slot = slot_base + int.widen(int.trailing_zeros(mask))
+                mask = mask & (mask - 1)
+                let key = slab_key(raw, ends_at, keys_at, slot)
+                let decoded = std.codec.decode_key(store.key_codec(f.locs), key)
+                    ?=> |e| {
+                        Store(Decode(e))
+                    }
+                if !allows(filter, f.ordinal, decoded) {
+                    continue
+                }
+                let s = score_prepared_at(prepared, raw, SLAB_HDR + slot * dims)
+                let count = list.len(best)
+                if count == k && best[count - 1].score > s {
+                    continue
+                }
+                flat_admit(mut best, k, s, key)
+            }
+        },
+    }
+    Ok(())
+}
+
+fn scan_slab[K](
+    f: Flat[K],
+    prepared: Prepared,
+    raw: Bytes,
+    k: u64,
+    filter: Filter,
+    mut best: List[Cand],
+) -> Result[(), Error] {
+    if list.len(raw) < SLAB_HDR {
+        return Error(Store(MigrationFault))
+    }
+    let stored_dims: u32 = list.word_le(raw, 0)
+    let stored_used: u32 = list.word_le(raw, 4)
+    let active_lo: u64 = list.word_le(raw, 8)
+    let active_hi: u64 = list.word_le(raw, 16)
+    let used: u64 = int.widen(stored_used)
+    if int.widen(stored_dims) != f.dims || used > SLAB_MAX_CAP {
+        return Error(Store(MigrationFault))
+    }
+    let ends_at = SLAB_HDR + used * f.dims
+    let keys_at = ends_at + used * 4
+    if list.len(raw) < keys_at {
+        return Error(Store(MigrationFault))
+    }
+    if active_lo != 0 {
+        scan_slab_mask(f, prepared, raw, ends_at, keys_at, active_lo, 0, k, filter, mut best)?
+    }
+    if active_hi != 0 {
+        scan_slab_mask(f, prepared, raw, ends_at, keys_at, active_hi, 64, k, filter, mut best)?
+    }
+    Ok(())
+}
+
+// Exact k-nearest-neighbor scan over contiguous block-packed slabs.
+// Matches Form A `query` bit-for-bit on scores and primary-key tie-breaking.
+pub fn query_flat[K](
+    tx: store.Tx,
+    f: Flat[K],
+    q: List[i8],
+    k: u64,
+    filter: Filter,
+) -> Result[List[Hit[K]], Error] {
+    if list.len(q) != f.dims {
+        return Error(Dimensions(list.len(q), f.dims))
+    }
+    if k == 0 {
+        return Ok(list.new())
+    }
+    if let Only(bits) = filter {
+        if std.bitset.count(bits) == 0 {
+            return Ok(list.new())
+        }
+    }
+    let prepared = prepare(f.metric, q)
+    let mut best: List[Cand] = list.with_capacity(k + 1)
+    let visited = store.visit_range(
+        tx,
+        f.slabs,
+        Unbounded,
+        Unbounded,
+        scoped fn(row: store.RowView[u32, Bytes]) -> Result[store.Visit, Error] {
+            let raw = store.row_bytes(row) ?=> |e| Store(e)
+            scan_slab(f, prepared, raw, k, filter, mut best)?
+            Ok(Continue)
+        },
+    )
+    match take visited {
+        Ok(Ok(())) => {},
+        Ok(Error(take problem)) => return Error(take problem),
+        Error(Tiered(Scan)) => {
+            list.clear(mut best)
+            let mut cursor = store.range(tx, f.slabs, Unbounded, Unbounded) ?=> |e| Store(e)
+            while let Some((_, raw)) = (store.next_in(tx, mut cursor) ?=> |e| Store(e)) {
+                scan_slab(f, prepared, raw, k, filter, mut best)?
+            }
+        },
+        Error(take problem) => return Error(Store(take problem)),
+    }
+    let mut out: List[Hit[K]] = list.with_capacity(list.len(best))
+    for c in best {
+        let key = std.codec.decode_key(store.key_codec(f.locs), c.key) ?=> |e| Store(Decode(e))
+        list.push(mut out, Hit(key: take key, score: c.score))
+    }
+    Ok(take out)
+}

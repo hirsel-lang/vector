@@ -1,31 +1,37 @@
 // Vectors per block: one Simd[u8, 32] lane per vector.
 const BATCH: u64 = 32
 
-// Whole blocks a stored run holds at most, a power of two.
-const RUN_BLOCKS: u32 = 8
+// Blocks packed into one contiguous cluster chunk (1,024 vectors per Store value).
+const CLUSTER_CHUNK_BLOCKS: u32 = 32
 
-// Code bytes a section aims at.
+// Up to this dimensionality, raw i8 rerank codes are co-located inside each
+// block right after its sign plane so a single zero-copy cluster chunk read
+// serves both FastScan pruning and exact AVX2 reranking. Above this threshold,
+// codes live in lazy 4 KiB sections in `.codes` so filtered-out high-dim
+// blocks avoid reading unreferenced code bytes.
+const INLINE_CODE_MAX_DIMS: u64 = 256
+
+// Code bytes a lazy section aims at when `!inline_codes(dims)`.
 const SECTION_BYTES: u64 = 4096
 
 // The factor columns of a block, base, f and g as f32 and the popcount as u16,
 // are COLUMNS groups of up to 8 f32 or 16 u16 each.
 const COLUMNS: u64 = 14
 
+fn inline_codes(dims: u64) -> bool {
+    dims <= INLINE_CODE_MAX_DIMS
+}
+
 // Up to 32 vectors of one cluster of one generation. Its stored bytes are the
-// factor columns base, f, g and pop, then the sign plane, then the end of each
-// slot's key as u32, all little-endian, then the keys end to end. The columns
-// keep the order scan_block leaves its sums in: base, f and g each are a group
-// of slots 0, 4, 8, .., then of 1, 5, 9, .., of 2, 6, .. and of 3, 7, .., and
-// pop is a group of the even slots, then of the odd ones. Every group of a
-// block of n slots has ceil(n / 4) * 4 bytes, so a load of a whole group of 32
-// bytes stays inside the block, in the sign plane at the furthest. Byte
-// p * 32 + v of the sign plane holds the signs of dimensions 8p .. 8p + 7 of
-// vector v. A cluster's whole blocks are stored end to end in runs of
-// RUN_BLOCKS and then of smaller powers of two, and a last block that is not
-// whole alone, so its row count tells its runs. `head` is the columns, with
-// room for BATCH slots, and the sign plane.
+// factor columns base, f, g and pop, then the sign plane, then (when
+// `inline_codes(dims)`) the `count * dims` raw i8 codes in slot order, then the
+// end of each slot's key as u32 LE, then the keys end to end. Up to
+// `CLUSTER_CHUNK_BLOCKS` blocks of one cluster are packed into a single Store
+// value prefixed by `n_blocks` u32 LE relative block end offsets for O(1)
+// in-slab indexing and zero-copy scanning.
 type Block {
     head: Bytes,
+    codes: Bytes,
     keys: List[Bytes]
 }
 
@@ -39,15 +45,35 @@ fn signs_at(count: u64) -> u64 {
     COLUMNS * group_bytes(count)
 }
 
-// The bytes of a block of `count` slots before its keys' ends.
+// The bytes of a block of `count` slots before its inline codes / key ends.
 fn head_bytes(padded: u64, count: u64) -> u64 {
     signs_at(count) + padded / 8 * BATCH
+}
+
+fn inline_code_bytes(dims: u64, count: u64) -> u64 {
+    if inline_codes(dims) {
+        count * dims
+    } else {
+        0
+    }
+}
+
+fn codes_at(padded: u64, count: u64) -> u64 {
+    head_bytes(padded, count)
+}
+
+fn ends_at(padded: u64, dims: u64, count: u64) -> u64 {
+    head_bytes(padded, count) + inline_code_bytes(dims, count)
+}
+
+fn keys_at(padded: u64, dims: u64, count: u64) -> u64 {
+    ends_at(padded, dims, count) + count * 4
 }
 
 fn empty_block(padded: u64) -> Block {
     let mut head: Bytes = list.new()
     list.fill(mut head, head_bytes(padded, BATCH), 0u8)
-    Block(head: take head, keys: list.new())
+    Block(head: take head, codes: list.new(), keys: list.new())
 }
 
 fn set_slot(mut head: Bytes, padded: u64, slot: u64, row: Encoded) {
@@ -62,13 +88,14 @@ fn set_slot(mut head: Bytes, padded: u64, slot: u64, row: Encoded) {
     }
 }
 
-fn put_block(mut out: Bytes, b: Block) {
+fn put_block(mut out: Bytes, b: Block, dims: u64) {
+    let count = list.len(b.keys)
     let mut held = 0u64
     for key in b.keys {
         held += list.len(key)
     }
-    list.reserve(mut out, list.len(b.head) + list.len(b.keys) * 4 + held)
-    let group = group_bytes(list.len(b.keys))
+    list.reserve(mut out, list.len(b.head) + inline_code_bytes(dims, count) + count * 4 + held)
+    let group = group_bytes(count)
     if group == BATCH {
         list.append(mut out, b.head)
     } else {
@@ -76,6 +103,9 @@ fn put_block(mut out: Bytes, b: Block) {
             list.append(mut out, list.slice(b.head, c * BATCH, c * BATCH + group))
         }
         list.append(mut out, list.slice(b.head, signs_at(BATCH), list.len(b.head)))
+    }
+    if inline_codes(dims) {
+        list.append(mut out, b.codes)
     }
     let mut end = 0u32
     for key in b.keys {
@@ -87,15 +117,15 @@ fn put_block(mut out: Bytes, b: Block) {
     }
 }
 
-// Where the block of `count` slots that starts at `from` in a run ends, or
-// None when the run does not hold it whole.
-fn block_end(run: Bytes, from: u64, padded: u64, count: u64) -> Option[u64] {
-    let keys_at = from + head_bytes(padded, count) + count * 4
-    if count == 0 || count > BATCH || list.len(run) < keys_at {
+// Where the block of `count` slots that starts at `from` in a slice ends, or
+// None when the slice does not hold it whole.
+fn block_end(run: Bytes, from: u64, padded: u64, dims: u64, count: u64) -> Option[u64] {
+    let k_at = from + keys_at(padded, dims, count)
+    if count == 0 || count > BATCH || list.len(run) < k_at {
         return None
     }
-    let held: u32 = list.word_le(run, keys_at - 4)
-    let end = keys_at + int.widen(held)
+    let held: u32 = list.word_le(run, k_at - 4)
+    let end = k_at + int.widen(held)
     if end > list.len(run) {
         return None
     }
@@ -103,19 +133,19 @@ fn block_end(run: Bytes, from: u64, padded: u64, count: u64) -> Option[u64] {
 }
 
 // The key of slot `slot` in a block of `count` slots.
-fn slot_key(raw: Bytes, padded: u64, count: u64, slot: u64) -> View[Bytes] in raw {
-    let ends = head_bytes(padded, count)
-    let keys_at = ends + count * 4
+fn slot_key(raw: Bytes, padded: u64, dims: u64, count: u64, slot: u64) -> View[Bytes] in raw {
+    let ends = ends_at(padded, dims, count)
+    let k_at = ends + count * 4
     let from: u32 = if slot == 0 {
         0
     } else {
         list.word_le(raw, ends + slot * 4 - 4)
     }
     let to: u32 = list.word_le(raw, ends + slot * 4)
-    list.slice(raw, keys_at + int.widen(from), keys_at + int.widen(to))
+    list.slice(raw, k_at + int.widen(from), k_at + int.widen(to))
 }
 
-fn block_of(raw: Bytes, padded: u64, count: u64) -> Block {
+fn block_of(raw: Bytes, padded: u64, dims: u64, count: u64) -> Block {
     let mut b = empty_block(padded)
     let group = group_bytes(count)
     for c in 0u64 .. COLUMNS {
@@ -126,10 +156,42 @@ fn block_of(raw: Bytes, padded: u64, count: u64) -> Block {
         signs_at(BATCH),
         list.slice(raw, signs_at(count), head_bytes(padded, count)),
     )
+    if inline_codes(dims) {
+        list.append(
+            mut b.codes,
+            list.slice(raw, codes_at(padded, count), ends_at(padded, dims, count)),
+        )
+    }
     for slot in 0u64 .. count {
-        list.push(mut b.keys, clone(slot_key(raw, padded, count, slot)))
+        list.push(mut b.keys, clone(slot_key(raw, padded, dims, count, slot)))
     }
     take b
+}
+
+// How many blocks lie in the chunk starting at `first_blk` of a cluster with
+// `filled` rows.
+fn chunk_blocks(filled: u32, first_blk: u32) -> u32 {
+    let total_blks = (filled + 31) / 32
+    order.min(total_blks - first_blk, CLUSTER_CHUNK_BLOCKS)
+}
+
+// Byte range `[from, to)` of block `idx` within a packed chunk of `n_blocks`
+// blocks, or None if the chunk header is malformed.
+fn chunk_block_bounds(raw: Bytes, n_blocks: u64, idx: u64) -> Option[(u64, u64)] {
+    let header = n_blocks * 4
+    if n_blocks == 0 || idx >= n_blocks || list.len(raw) < header {
+        return None
+    }
+    let rel_from: u64 = if idx == 0 {
+        0
+    } else {
+        int.widen((list.word_le(raw, (idx - 1) * 4) : u32))
+    }
+    let rel_to: u64 = int.widen((list.word_le(raw, idx * 4) : u32))
+    if rel_from > rel_to || header + rel_to > list.len(raw) {
+        return None
+    }
+    Some((header + rel_from, header + rel_to))
 }
 
 // A block's codes lie in sections of this many slots, in slot order.

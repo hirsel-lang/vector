@@ -150,7 +150,10 @@ pub fn query[K, V](
                         if actual != width {
                             return Error(Dimensions(width, actual))
                         }
-                        score(v.metric, q, owned)
+                        match view prepared {
+                            Some(ready) => score_prepared_i8(ready, owned),
+                            None => score(v.metric, q, owned),
+                        }
                     },
                 }
                 let count = list.len(best)

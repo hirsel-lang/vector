@@ -11,7 +11,22 @@ pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), 
             store.put(mut tx, env.tables.places, (1u32, b"a"), Masked)?
             store.put(mut tx, env.tables.places, (1u32, b"a\x00"), Masked)?
             store.put(mut tx, env.tables.places, (2u32, b"a\x00"), At(2, 0, 0))?
-            store.put(mut tx, env.tables.codes, (2u32, 0u32, 0u32, 0u32), b"\x0c")?
+            if inline_codes(env.dims) {
+                let mut blk = empty_block(env.padded)
+                list.push(mut blk.keys, b"a\x00")
+                list.push(mut blk.codes, 12u8)
+                let mut b_bytes: Bytes = list.new()
+                put_block(mut b_bytes, blk, env.dims)
+                let mut chunk: Bytes = list.with_capacity(4 + list.len(b_bytes))
+                list.put_word_le(mut chunk, (int.narrow(list.len(b_bytes)) : u32))
+                list.append(mut chunk, b_bytes)
+                store.put(mut tx, env.tables.blocks, (2u32, 0u32, 0u32), chunk)?
+                let mut bloom = empty_bloom()
+                bloom_set_hash(mut bloom, bloom_hash(b"a\x00"))
+                store.put(mut tx, env.tables.fills, 2u32, encode_fills([1u32], bloom))?
+            } else {
+                store.put(mut tx, env.tables.codes, (2u32, 0u32, 0u32, 0u32), b"\x0c")?
+            }
             store.put(
                 mut tx,
                 env.tables.gens,
@@ -84,8 +99,8 @@ pub fn ivf_fill_bound[K, V](db: store.Db, v: Ivf[K, V]) -> Result[(u64, u64), st
                 let Some(raw) = store.fetch(tx, env.tables.fills, held.id)? else {
                     continue
                 }
-                for i in 0u64 .. list.len(raw) / 8 {
-                    let filled: u32 = list.word_le(raw, i * 8 + 4)
+                let (pairs, _) = parse_fills_pairs(raw)?
+                for (_, filled) in pairs {
                     let n: u64 = int.widen(filled)
                     most = order.max(most, n)
                     rows += n
@@ -115,19 +130,12 @@ pub fn ivf_lineage_audit[K, V](
         store.copy_env(v),
         fn(tx, env) -> Result[(List[(u32, u64)], List[(u32, u64)], List[u32]), store.Error] {
             let mut stored: List[(u32, u64)] = list.new()
-            let mut lineages = store.range(tx, env.tables.lineages, Unbounded, Unbounded)?
-            while let Some((id, trained)) = store.next_in(tx, mut lineages)? {
-                list.push(mut stored, (id, list.len(trained) / env.dims))
-            }
             let mut turned: List[(u32, u64)] = list.new()
-            let mut rotated = store.range(tx, env.tables.rotated, Unbounded, Unbounded)?
-            while let Some(((id, _), _)) = store.next_in(tx, mut rotated)? {
-                let n = list.len(turned)
-                if n != 0 && turned[n - 1].0 == id {
-                    turned[n - 1] = (id, turned[n - 1].1 + 1)
-                } else {
-                    list.push(mut turned, (id, 1u64))
-                }
+            let mut lineages = store.range(tx, env.tables.lineages, Unbounded, Unbounded)?
+            while let Some((id, raw)) = store.next_in(tx, mut lineages)? {
+                let t = decode_lineage(Some(id), env.dims, env.padded, raw)?
+                list.push(mut stored, (id, t.clusters))
+                list.push(mut turned, (id, list.len(t.rotated) / (env.padded * 4)))
             }
             let mut named: List[u32] = list.new()
             let mut gens = store.range(tx, env.tables.gens, Unbounded, Unbounded)?
@@ -239,15 +247,18 @@ pub fn check_bounds(metric: Metric, dims: u64) {
     }
     let mut centroids: Bytes = list.new()
     push_code(mut centroids, codes[0])
-    let t = Trained(id: None, clusters: 1, centroids: take centroids)
+    let t = Trained(id: None, clusters: 1, centroids: take centroids, rotated: list.new())
     let mut block = empty_block(padded)
     for slot in 0u64 .. BATCH {
         let row = encode(t, metric, dims, padded, rotation, prepare(L2, codes[slot + 2]))
         set_slot(mut block.head, padded, slot, row)
+        if inline_codes(dims) {
+            push_code(mut block.codes, codes[slot + 2])
+        }
         list.push(mut block.keys, [int.truncate(slot)])
     }
     let mut raw: Bytes = list.new()
-    put_block(mut raw, block)
+    put_block(mut raw, block, dims)
     let mut rotated_c: Bytes = list.new()
     for x in rotate(rotation, padded, widened(codes[0], padded)) {
         list.put_word_le(mut rotated_c, (int.truncate(x >> 1) : u32))
@@ -281,13 +292,16 @@ pub fn check_bounds(metric: Metric, dims: u64) {
     // A block of fewer rows is stored narrower, reads back as it was and gives
     // its rows the same bounds.
     for count in [1u64, 4u64, 6u64, 19u64, 29u64] {
-        let mut part = block_of(raw, padded, BATCH)
+        let mut part = block_of(raw, padded, dims, BATCH)
         list.truncate(mut part.keys, count)
+        if inline_codes(dims) {
+            list.truncate(mut part.codes, count * dims)
+        }
         let mut stored: Bytes = list.new()
-        put_block(mut stored, part)
+        put_block(mut stored, part, dims)
         let mut again: Bytes = list.new()
-        put_block(mut again, block_of(stored, padded, count))
-        if block_end(stored, 0, padded, count) != Some(list.len(stored)) || again != stored {
+        put_block(mut again, block_of(stored, padded, dims, count), dims)
+        if block_end(stored, 0, padded, dims, count) != Some(list.len(stored)) || again != stored {
             fail("\(dims) dimensions: a block of \(count) rows reads back as another")
         }
         let mut few: Inline[f32, 32] = [0.0; 32]

@@ -1,0 +1,985 @@
+// Class-level differential oracle laws for Win #7:
+// - `flat_slab_oracle`: randomized differential oracle for contiguous
+//   block-packed Form A slabs (`Flat[K]`) vs brute-force model and covering
+//   Form A (`Vectors[K, V]`), across 6 dimensionalities, both metrics,
+//   batched & point mutations, dead-slot reuse in lo/hi bitmasks, empty-slab
+//   removal, compaction, uncommitted reads, MVCC snapshots, and Tiered slabs.
+// - `ivf_packed_cache_oracle`: randomized differential oracle for Form B
+//   single-cluster packed chunks (including >1,024-row multi-chunk rollover),
+//   co-located rotated centroids, inline shadow Blooms, and `IvfCache` exact
+//   per-generation slot tombstones across no-image, single-gen, unstepped
+//   tail, multi-gen overwrites, delete-only generations, merges, rebuilds,
+//   and older vs newer MVCC snapshots, in both inline (`<=256D`) and lazy
+//   high-dim (`>256D`) regimes.
+
+fn oracle_vec(mut state: u64, dims: u64, small_range: bool) -> List[i8] {
+    let mut out: List[i8] = list.with_capacity(dims)
+    for _ in 0u64 .. dims {
+        let r = draw(mut state)
+        let v: i64 = if small_range {
+            // Narrow range creates frequent exact score ties to stress tie-breaking.
+            let b: u8 = int.narrow(r % 5)
+            int.widen(b) - 2
+        } else {
+            let b: u8 = int.narrow(r % 256)
+            int.widen(b) - 128
+        }
+        list.push(mut out, int.narrow(v))
+    }
+    take out
+}
+
+fn oracle_rank_map(
+    model: Map[u64, List[i8]],
+    metric: vector.Metric,
+    q: List[i8],
+    k: u64,
+    filter: vector.Filter,
+) -> List[vector.Hit[u64]] {
+    let mut keys: List[u64] = list.new()
+    for (key, _) in model {
+        list.push(mut keys, key)
+    }
+    list.sort_ordered(mut keys)
+    let mut out: List[vector.Hit[u64]] = list.new()
+    if k == 0 {
+        return take out
+    }
+    for key in keys {
+        let allowed = match view filter {
+            Every => true,
+            Only(bits) => key < std.bitset.len(bits) && std.bitset.get(bits, key),
+        }
+        if !allowed {
+            continue
+        }
+        let Some(code) = map.get(model, key) else {
+            continue
+        }
+        let s = model_score(metric, q, code)
+        let hit = vector.Hit(key: key, score: s)
+        let count = list.len(out)
+        if count == k && out[count - 1].score >= s {
+            continue
+        }
+        let mut at = count
+        while at > 0 && out[at - 1].score < s {
+            at -= 1
+        }
+        std.list.insert(mut out, at, take hit)
+        if list.len(out) > k {
+            list.truncate(mut out, k)
+        }
+    }
+    take out
+}
+
+fn flat_look_hits(
+    db: store.Db,
+    snap: store.Snapshot,
+    flat: vector.Flat[u64],
+    q: List[i8],
+    k: u64,
+    filter: vector.Filter,
+) -> List[vector.Hit[u64]] waits {
+    let reader = result.unwrap(store.reader(db))
+    let looked = result
+        .unwrap(store.look(
+        reader,
+        snap,
+        Some(1099511627776),
+        (store.copy_env(flat), store.copy_env(q), k, store.copy_env(filter)),
+        fn(tx, input) -> Result[List[vector.Hit[u64]], vector.Error] {
+            vector.query_flat(tx, input.0, input.1, input.2, input.3)
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("flat oracle: look did not run")
+    }
+    hits_or_fail(clone(seen.value))
+}
+
+fn flat_look_get(
+    db: store.Db,
+    snap: store.Snapshot,
+    flat: vector.Flat[u64],
+    key: u64,
+) -> Option[List[i8]] waits {
+    let reader = result.unwrap(store.reader(db))
+    let looked = result
+        .unwrap(store.look(
+        reader,
+        snap,
+        Some(1099511627776),
+        (store.copy_env(flat), key),
+        fn(tx, input) -> Result[Option[List[i8]], vector.Error] {
+            vector.flat_get(tx, input.0, input.1)
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("flat oracle: flat_get look did not run")
+    }
+    result.unwrap(clone(seen.value))
+}
+
+fn check_flat_against_oracle(
+    db: store.Db,
+    snap: store.Snapshot,
+    flat: vector.Flat[u64],
+    near: Near,
+    model: Map[u64, List[i8]],
+    metric: vector.Metric,
+    dims: u64,
+    mut state: u64,
+    label: String,
+) waits {
+    let ks: Inline[u64, 4] = [0, 1, 5, 16]
+    let mut half = std.bitset.new(512)
+    for bit in 0u64 .. 512 {
+        if bit % 2 == 0 {
+            std.bitset.set(mut half, bit)
+        }
+    }
+    let mut single = std.bitset.new(512)
+    std.bitset.set(mut single, 17)
+    let empty_f = std.bitset.new(512)
+    let filters: List[
+        vector.Filter,
+    ] = [Every, Only(take half), Only(take single), Only(take empty_f)]
+    for qi in 0u64 .. 3 {
+        let q = oracle_vec(mut state, dims, qi == 0)
+        for k in ks {
+            for f in filters {
+                let want = oracle_rank_map(model, metric, q, k, clone(f))
+                let got_flat = flat_look_hits(db, clone(snap), flat, q, k, clone(f))
+                if !same_hits(want, got_flat) {
+                    fail(
+                        "flat oracle (\(label), dims=\(dims), k=\(k)): Flat disagrees with brute-force oracle",
+                    )
+                }
+                let reader = result.unwrap(store.reader(db))
+                let looked = result
+                    .unwrap(store.look(
+                    reader,
+                    clone(snap),
+                    Some(1099511627776),
+                    (store.copy_env(near), store.copy_env(q), k, store.copy_env(f)),
+                    fn(tx, input) -> Found {
+                        vector.query(tx, input.0, input.1, input.2, input.3)
+                    },
+                ))
+                let Seen(take seen) = take looked else {
+                    fail("flat oracle: covering look did not run")
+                }
+                let got_near = hits_or_fail(clone(seen.value))
+                if !same_hits(want, got_near) {
+                    fail(
+                        "flat oracle (\(label), dims=\(dims), k=\(k)): Flat disagrees with covering Form A",
+                    )
+                }
+            }
+        }
+    }
+}
+
+fn run_flat_oracle_case(
+    d: Dir,
+    clock: Clock,
+    random: Random,
+    tasks: Tasks,
+    dims: u64,
+    metric: vector.Metric,
+    tiered: bool,
+) waits {
+    let mut state = store.splitmix64(0xf1a70000u64 ^ dims)
+    if let Dot = metric {
+        state = store.splitmix64(state ^ 0xdeadbeefu64)
+    }
+    let mut db = if tiered {
+        let mut dir_name = string.with_capacity(64)
+        string.push(mut dir_name, "flat-oracle-")
+        let directory = result.unwrap(host.mkdtemp(d, mut dir_name))
+        let mut overrides = store.default_settings()
+        overrides.resident_limit = Some(300000000)
+        let options = store.writer_opening(Directory, 2147483648, overrides)
+        result.unwrap(store.open(tasks, directory, clock, random, options))
+    } else {
+        result
+            .unwrap(store.memory(
+            clock,
+            random,
+            store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+        ))
+    }
+    let mut decl = result.unwrap(store.declare(db, Migrate))
+    let codes_codec: std.codec.Codec[List[i8]] = std.codec.of_list()
+    let mut pts_decl = result
+        .unwrap(store.declare_table_with(mut decl, "points", std.codec.key_u64(), codes_codec))
+    let near = result
+        .unwrap(vector.declare(
+        mut decl,
+        mut pts_decl,
+        "near",
+        metric,
+        code.describe(row_code),
+        code.describe(row_ordinal),
+    ))
+    let points = result.unwrap(store.finish(mut decl, take pts_decl))
+    let flat = result
+        .unwrap(vector.declare_flat(mut decl, "packed", dims, metric, code.describe(row_ordinal)))
+    let _ = result.unwrap(store.seal(mut db, take decl))
+    if vector.flat_dims(flat) != dims {
+        fail("flat oracle: flat_dims mismatch")
+    }
+
+    let mut model: Map[u64, List[i8]] = map.new()
+
+    // 1. Empty index & wrong-dimension refusal.
+    check_flat_against_oracle(
+        db,
+        store.snapshot(db),
+        flat,
+        near,
+        model,
+        metric,
+        dims,
+        mut state,
+        "empty",
+    )
+    let bad_q = oracle_vec(mut state, dims + 1, false)
+    let reader = result.unwrap(store.reader(db))
+    let bad_res = result
+        .unwrap(store.look(
+        reader,
+        store.snapshot(db),
+        Some(1099511627776),
+        (store.copy_env(flat), store.copy_env(bad_q)),
+        fn(tx, input) -> Result[List[vector.Hit[u64]], vector.Error] {
+            vector.query_flat(tx, input.0, input.1, 5, Every)
+        },
+    ))
+    let Seen(bad_seen) = take bad_res else {
+        fail("flat oracle: bad_q look did not run")
+    }
+    match view bad_seen.value {
+        Error(Dimensions(_, _)) => (),
+        _ => fail("flat oracle: query_flat did not refuse wrong query dimensions"),
+    }
+
+    // 2. Bulk batch spanning multiple slabs (260 rows > 2 full 128-slot slabs,
+    // including duplicate overwrites inside the same batch + narrow-range ties).
+    let mut batch: List[(u64, List[i8])] = list.new()
+    for k in 0u64 .. 260 {
+        let v = oracle_vec(mut state, dims, k % 3 == 0)
+        let _ = map.insert(mut model, k, clone(v))
+        list.push(mut batch, (k, take v))
+    }
+    for dup in [0u64, 17u64, 127u64, 128u64, 259u64] {
+        let v = oracle_vec(mut state, dims, false)
+        let _ = map.insert(mut model, dup, clone(v))
+        list.push(mut batch, (dup, take v))
+    }
+    let Committed(
+        _,
+    ) = result
+        .unwrap(store.run(
+        mut db,
+        Some(1099511627776),
+        (store.copy_env(points), store.copy_env(flat), store.copy_env(batch)),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            for (k, v) in env.2 {
+                store.put(mut tx, env.0, k, clone(v))?
+            }
+            result.unwrap(vector.flat_put_many(mut tx, env.1, env.2))
+            Ok(())
+        },
+    )) else {
+        fail("flat oracle: bulk batch did not commit")
+    }
+    if tiered {
+        let catalog = result
+            .unwrap(store.catalog_entries(result.unwrap(store.reader(db)), store.snapshot(db)))
+        for entry in catalog {
+            if entry.name == "packed.slabs" {
+                result.unwrap(store.set_residency(mut db, entry.id, Tiered(compress: true)))
+            }
+        }
+        let _ = result.unwrap(store.checkpoint(mut db))
+    }
+    let snap_after_bulk = store.snapshot(db)
+    let model_after_bulk = clone(model)
+    check_flat_against_oracle(
+        db,
+        clone(snap_after_bulk),
+        flat,
+        near,
+        model,
+        metric,
+        dims,
+        mut state,
+        "bulk",
+    )
+
+    // 3. Delete an entire middle slab (keys 128..256) to verify empty-slab
+    // removal, plus sparse deletes in lo (0..63) and hi (64..127) slots.
+    let mut del_keys: List[u64] = list.new()
+    for k in 128u64 .. 256 {
+        list.push(mut del_keys, k)
+        let _ = map.remove(mut model, k)
+    }
+    for k in [1u64, 5u64, 63u64, 64u64, 65u64, 126u64, 127u64, 999u64] {
+        list.push(mut del_keys, k)
+        let _ = map.remove(mut model, k)
+    }
+    // Duplicate key in delete_many must be idempotent.
+    list.push(mut del_keys, 5u64)
+    let Committed(
+        _,
+    ) = result
+        .unwrap(store.run(
+        mut db,
+        Some(1099511627776),
+        (store.copy_env(points), store.copy_env(flat), store.copy_env(del_keys)),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            for k in env.2 {
+                let _ = store.delete(mut tx, env.0, k)?
+            }
+            let _ = result.unwrap(vector.flat_delete_many(mut tx, env.1, env.2))
+            Ok(())
+        },
+    )) else {
+        fail("flat oracle: delete_many did not commit")
+    }
+    check_flat_against_oracle(
+        db,
+        store.snapshot(db),
+        flat,
+        near,
+        model,
+        metric,
+        dims,
+        mut state,
+        "deleted",
+    )
+
+    // 4. Point flat_put (reusing dead lo/hi slots + in-place overwrites) +
+    // point flat_delete + uncommitted read inside the same transaction!
+    let mut point_puts: List[(u64, List[i8])] = list.new()
+    for k in [1u64, 64u64, 300u64, 301u64, 302u64, 10u64, 70u64] {
+        let v = oracle_vec(mut state, dims, k % 2 == 0)
+        let _ = map.insert(mut model, k, clone(v))
+        list.push(mut point_puts, (k, take v))
+    }
+    let _ = map.remove(mut model, 12u64)
+    let probe_q = oracle_vec(mut state, dims, false)
+    let want_in_tx = oracle_rank_map(model, metric, probe_q, 10, Every)
+    let Committed(
+        _,
+    ) = result
+        .unwrap(store.run(
+        mut db,
+        Some(1099511627776),
+        (
+            store.copy_env(points),
+            store.copy_env(flat),
+            store.copy_env(point_puts),
+            store.copy_env(probe_q),
+            store.copy_env(want_in_tx),
+        ),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            for (k, v) in env.2 {
+                store.put(mut tx, env.0, k, clone(v))?
+                result.unwrap(vector.flat_put(mut tx, env.1, k, clone(v)))
+            }
+            let _ = store.delete(mut tx, env.0, 12u64)?
+            if !result.unwrap(vector.flat_delete(mut tx, env.1, 12u64)) {
+                fail("flat oracle: flat_delete of live key returned false")
+            }
+            if result.unwrap(vector.flat_delete(mut tx, env.1, 12u64)) {
+                fail("flat oracle: second flat_delete of deleted key returned true")
+            }
+            let got_in_tx = result.unwrap(vector.query_flat(tx, env.1, env.3, 10, Every))
+            if !same_hits(env.4, got_in_tx) {
+                fail("flat oracle: uncommitted query_flat disagreed with oracle")
+            }
+            Ok(())
+        },
+    )) else {
+        fail("flat oracle: point tx did not commit")
+    }
+    check_flat_against_oracle(
+        db,
+        store.snapshot(db),
+        flat,
+        near,
+        model,
+        metric,
+        dims,
+        mut state,
+        "point",
+    )
+
+    // Verify MVCC snapshot isolation: old snapshot still sees pre-delete bulk state.
+    check_flat_against_oracle(
+        db,
+        snap_after_bulk,
+        flat,
+        near,
+        model_after_bulk,
+        metric,
+        dims,
+        mut state,
+        "mvcc-old-snap",
+    )
+
+    // 5. Compact and verify every point lookup + top-K remains identical.
+    let Committed(
+        _,
+    ) = result
+        .unwrap(store.run(
+        mut db,
+        Some(1099511627776),
+        store.copy_env(flat),
+        fn(mut tx, env) -> Result[(), store.Error] {
+            let _ = result.unwrap(vector.flat_compact(mut tx, env))
+            Ok(())
+        },
+    )) else {
+        fail("flat oracle: compact did not commit")
+    }
+    let snap_now = store.snapshot(db)
+    for check_k in [0u64, 1u64, 12u64, 64u64, 130u64, 259u64, 300u64, 999u64] {
+        let got = flat_look_get(db, clone(snap_now), flat, check_k)
+        let want: Option[List[i8]] = match map.get(model, check_k) {
+            Some(c) => Some(clone(c)),
+            None => None,
+        }
+        if got != want {
+            fail("flat oracle: flat_get mismatch after compact for key \(check_k)")
+        }
+    }
+    check_flat_against_oracle(db, snap_now, flat, near, model, metric, dims, mut state, "compacted")
+    result.unwrap(store.close(take db))
+}
+
+/// bug: block-packed Form A slabs (`Flat[K]`) diverge from exact top-K ranking
+/// or primary-key tie-breaking across SIMD tails, multi-slab splits, lo/hi
+/// dead-slot reuse, empty-slab removal, compaction, uncommitted mutations,
+/// MVCC snapshots, or Tiered residency.
+/// oracle: independent brute-force ranking over an in-memory map AND covering
+/// Form A (`vector.query`) on identical mutations.
+@test
+fn flat_slab_oracle(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+    run_flat_oracle_case(d, clock, random, tasks, 4, L2, false)
+    run_flat_oracle_case(d, clock, random, tasks, 17, Dot, false)
+    run_flat_oracle_case(d, clock, random, tasks, 32, L2, false)
+    run_flat_oracle_case(d, clock, random, tasks, 65, Dot, false)
+    run_flat_oracle_case(d, clock, random, tasks, 128, L2, true)
+    run_flat_oracle_case(d, clock, random, tasks, 300, L2, false)
+    Ok(())
+}
+
+fn ivf_look_exact_all(
+    db: store.Db,
+    snap: store.Snapshot,
+    far: Far,
+    mut cache: vector.IvfCache,
+    warm: vector.IvfCache,
+    q: List[i8],
+    k: u64,
+    filter: vector.Filter,
+) -> (List[vector.Hit[u64]], List[vector.Hit[u64]], List[vector.Hit[u64]]) waits {
+    let reader = result.unwrap(store.reader(db))
+    let looked = result
+        .unwrap(store.look(
+        reader,
+        snap,
+        None,
+        (
+            store.copy_env(far),
+            store.copy_env(cache),
+            store.copy_env(warm),
+            store.copy_env(q),
+            k,
+            store.copy_env(filter),
+        ),
+        fn(tx, input) -> (Found, Found, Found, vector.IvfCache) {
+            let mut c = clone(input.1)
+            let a = vector.query_ivf_exact(tx, input.0, input.3, input.4, clone(input.5))
+            let b = vector.query_ivf_exact_cached(
+                tx,
+                input.0,
+                mut c,
+                input.3,
+                input.4,
+                clone(input.5),
+            )
+            let w = vector.query_ivf_exact_with_cache(
+                tx,
+                input.0,
+                input.2,
+                input.3,
+                input.4,
+                input.5,
+            )
+            (take a, take b, take w, take c)
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("ivf oracle: exact look did not run")
+    }
+    let out: (Found, Found, Found, vector.IvfCache) = clone(seen.value)
+    let (take a, take b, take w, take next_cache) = take out
+    cache = take next_cache
+    (hits_or_fail(take a), hits_or_fail(take b), hits_or_fail(take w))
+}
+
+fn ivf_look_approx_all(
+    db: store.Db,
+    snap: store.Snapshot,
+    far: Far,
+    mut cache: vector.IvfCache,
+    warm: vector.IvfCache,
+    q: List[i8],
+    k: u64,
+    probes: u32,
+    filter: vector.Filter,
+) -> (List[vector.Hit[u64]], List[vector.Hit[u64]], List[vector.Hit[u64]]) waits {
+    let reader = result.unwrap(store.reader(db))
+    let looked = result
+        .unwrap(store.look(
+        reader,
+        snap,
+        None,
+        (
+            store.copy_env(far),
+            store.copy_env(cache),
+            store.copy_env(warm),
+            store.copy_env(q),
+            k,
+            probes,
+            store.copy_env(filter),
+        ),
+        fn(tx, input) -> (Found, Found, Found, vector.IvfCache) {
+            let mut c = clone(input.1)
+            let a = vector.query_ivf(tx, input.0, input.3, input.4, input.5, clone(input.6))
+            let b = vector.query_ivf_cached(
+                tx,
+                input.0,
+                mut c,
+                input.3,
+                input.4,
+                input.5,
+                clone(input.6),
+            )
+            let w = vector.query_ivf_with_cache(
+                tx,
+                input.0,
+                input.2,
+                input.3,
+                input.4,
+                input.5,
+                input.6,
+            )
+            (take a, take b, take w, take c)
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("ivf oracle: approx look did not run")
+    }
+    let out: (Found, Found, Found, vector.IvfCache) = clone(seen.value)
+    let (take a, take b, take w, take next_cache) = take out
+    cache = take next_cache
+    (hits_or_fail(take a), hits_or_fail(take b), hits_or_fail(take w))
+}
+
+fn warm_cache_at(db: store.Db, snap: store.Snapshot, far: Far) -> vector.IvfCache waits {
+    let reader = result.unwrap(store.reader(db))
+    let looked = result
+        .unwrap(store.look(
+        reader,
+        snap,
+        None,
+        store.copy_env(far),
+        fn(tx, env) -> Result[vector.IvfCache, vector.Error] {
+            vector.warm_ivf_cache(tx, env)
+        },
+    ))
+    let Seen(take seen) = take looked else {
+        fail("ivf oracle: warm_ivf_cache look did not run")
+    }
+    result.unwrap(clone(seen.value))
+}
+
+fn verify_ivf_stage(
+    db: store.Db,
+    snap: store.Snapshot,
+    far: Far,
+    mut cache: vector.IvfCache,
+    warm: vector.IvfCache,
+    stale_warm: vector.IvfCache,
+    model: Map[u64, List[i8]],
+    metric: vector.Metric,
+    dims: u64,
+    mut state: u64,
+    label: String,
+) waits {
+    let mut half = std.bitset.new(512)
+    for b in 0u64 .. 512 {
+        if b % 2 == 1 {
+            std.bitset.set(mut half, b)
+        }
+    }
+    let mut one = std.bitset.new(512)
+    std.bitset.set(mut one, 42)
+    let none_f = std.bitset.new(512)
+    let filters: List[vector.Filter] = [Every, Only(take half), Only(take one), Only(take none_f)]
+    for qi in 0u64 .. 3 {
+        let q = oracle_vec(mut state, dims, qi == 0)
+        for f in filters {
+            let want = oracle_rank_map(model, metric, q, 10, clone(f))
+            let (
+                e_unc,
+                e_cac,
+                e_wrm,
+            ) = ivf_look_exact_all(db, clone(snap), far, mut cache, clone(warm), q, 10, clone(f))
+            if !same_hits(want, e_unc) || !same_hits(want, e_cac) || !same_hits(want, e_wrm) {
+                fail(
+                    "ivf oracle (\(label), dims=\(dims)): exact query disagreed with brute-force oracle",
+                )
+            }
+            // Stale warm cache from an older generation must still produce the exact answer!
+            let (
+                _,
+                _,
+                e_stale,
+            ) = ivf_look_exact_all(
+                db,
+                clone(snap),
+                far,
+                mut cache,
+                clone(stale_warm),
+                q,
+                10,
+                clone(f),
+            )
+            if !same_hits(want, e_stale) {
+                fail(
+                    "ivf oracle (\(label), dims=\(dims)): stale IvfCache returned stale exact hits",
+                )
+            }
+            for probes in [1u32, 3u32, 8u32] {
+                let (
+                    p_unc,
+                    p_cac,
+                    p_wrm,
+                ) = ivf_look_approx_all(
+                    db,
+                    clone(snap),
+                    far,
+                    mut cache,
+                    clone(warm),
+                    q,
+                    10,
+                    probes,
+                    clone(f),
+                )
+                if !same_hits(p_unc, p_cac) || !same_hits(p_unc, p_wrm) {
+                    fail(
+                        "ivf oracle (\(label), dims=\(dims), p=\(probes)): cached vs uncached query_ivf diverged",
+                    )
+                }
+                // Every returned hit must exist in model, pass filter, have exact score, and no duplicate keys.
+                let mut seen_keys: std.set.Set[u64] = std.set.new()
+                for hit in p_unc {
+                    if !std.set.insert(mut seen_keys, hit.key) {
+                        fail("ivf oracle (\(label)): duplicate key returned")
+                    }
+                    let Some(code) = map.get(model, hit.key) else {
+                        fail("ivf oracle (\(label)): deleted or ghost key \(hit.key) returned")
+                    }
+                    if hit.score != model_score(metric, q, code) {
+                        fail("ivf oracle (\(label)): rerank score mismatch for key \(hit.key)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_ivf_oracle_regime(
+    clock: Clock,
+    random: Random,
+    dims: u64,
+    clusters: u32,
+    metric: vector.Metric,
+    label: String,
+) waits {
+    let mut state = store.splitmix64(0x1bf00000u64 ^ dims)
+    if let Dot = metric {
+        state = store.splitmix64(state ^ 0x55aa55aau64)
+    }
+    let shape = vector.Shape(dims: dims, clusters: clusters, steps: 1099511627776u64)
+    let (
+        take opened,
+        points,
+        _near,
+        far,
+    ) = open_far(clock, random, metric, code.describe(row_ordinal), shape)
+    let mut db = take opened
+    let mut model: Map[u64, List[i8]] = map.new()
+    let mut cache = vector.new_ivf_cache()
+
+    // Stage 0: Before any image exists.
+    let mut init_steps: List[Step] = list.new()
+    for k in 0u64 .. 24 {
+        let v = oracle_vec(mut state, dims, k % 4 == 0)
+        let _ = map.insert(mut model, k, clone(v))
+        list.push(mut init_steps, Put(k, take v))
+    }
+    write_rows(mut db, points, far, take init_steps)
+    let warm0 = warm_cache_at(db, store.snapshot(db), far)
+    verify_ivf_stage(
+        db,
+        store.snapshot(db),
+        far,
+        mut cache,
+        clone(warm0),
+        warm0,
+        model,
+        metric,
+        dims,
+        mut state, "\(label)-no-image",
+    )
+
+    // Stage 1: Gen 1 published (180 rows across clusters + partial blocks).
+    let mut s1_steps: List[Step] = list.new()
+    for k in 24u64 .. 180 {
+        let v = oracle_vec(mut state, dims, k % 5 == 0)
+        let _ = map.insert(mut model, k, clone(v))
+        list.push(mut s1_steps, Put(k, take v))
+    }
+    write_rows(mut db, points, far, take s1_steps)
+    let _ = settle(mut db, far)
+    let snap1 = store.snapshot(db)
+    let model1 = clone(model)
+    let warm1 = warm_cache_at(db, clone(snap1), far)
+    verify_ivf_stage(
+        db,
+        clone(snap1),
+        far,
+        mut cache,
+        clone(warm1),
+        clone(warm1),
+        model,
+        metric,
+        dims,
+        mut state, "\(label)-gen1",
+    )
+
+    // Stage 2: Unprojected tail (overwrites + deletes + inserts).
+    let mut s2_steps: List[Step] = list.new()
+    for k in 0u64 .. 25 {
+        let v = oracle_vec(mut state, dims, false)
+        let _ = map.insert(mut model, k, clone(v))
+        list.push(mut s2_steps, Put(k, take v))
+    }
+    for k in 25u64 .. 40 {
+        let _ = map.remove(mut model, k)
+        list.push(mut s2_steps, Delete(k))
+    }
+    for k in 180u64 .. 205 {
+        let v = oracle_vec(mut state, dims, k % 2 == 0)
+        let _ = map.insert(mut model, k, clone(v))
+        list.push(mut s2_steps, Put(k, take v))
+    }
+    write_rows(mut db, points, far, take s2_steps)
+    let warm2_tail = warm_cache_at(db, store.snapshot(db), far)
+    verify_ivf_stage(
+        db,
+        store.snapshot(db),
+        far,
+        mut cache,
+        warm2_tail,
+        clone(warm1),
+        model,
+        metric,
+        dims,
+        mut state, "\(label)-tail",
+    )
+
+    // Stage 3: Fold Stage 2 into Gen 2 (two live generations -> tombstones + Bloom).
+    let _ = settle(mut db, far)
+    let warm2 = warm_cache_at(db, store.snapshot(db), far)
+    verify_ivf_stage(
+        db,
+        store.snapshot(db),
+        far,
+        mut cache,
+        clone(warm2),
+        clone(warm1),
+        model,
+        metric,
+        dims,
+        mut state, "\(label)-gen2",
+    )
+    // Verify old MVCC snapshot `snap1` with `warm1` still sees exact Stage-1 state!
+    verify_ivf_stage(
+        db,
+        snap1,
+        far,
+        mut cache,
+        clone(warm1),
+        clone(warm2),
+        model1,
+        metric,
+        dims,
+        mut state, "\(label)-mvcc-snap1",
+    )
+
+    // Stage 4: Delete-only generation (Gen 3 has ONLY Masked entries, zero GenMeta row!).
+    let mut del_only: List[Step] = list.new()
+    for k in 42u64 .. 62 {
+        let _ = map.remove(mut model, k)
+        list.push(mut del_only, Delete(k))
+    }
+    write_rows(mut db, points, far, take del_only)
+    let _ = settle(mut db, far)
+    let warm3 = warm_cache_at(db, store.snapshot(db), far)
+    verify_ivf_stage(
+        db,
+        store.snapshot(db),
+        far,
+        mut cache,
+        clone(warm3),
+        clone(warm1),
+        model,
+        metric,
+        dims,
+        mut state, "\(label)-delete-only-gen",
+    )
+
+    // Stage 5: Rebuild + re-settle (tests cache invalidation across rebuild!).
+    let _ = result.unwrap(store.rebuild(mut db, vector.ivf_name(far)))
+    let warm_rebuilding = warm_cache_at(db, store.snapshot(db), far)
+    verify_ivf_stage(
+        db,
+        store.snapshot(db),
+        far,
+        mut cache,
+        warm_rebuilding,
+        clone(warm3),
+        model,
+        metric,
+        dims,
+        mut state, "\(label)-rebuilding",
+    )
+    let _ = settle(mut db, far)
+    let warm_rebuilt = warm_cache_at(db, store.snapshot(db), far)
+    verify_ivf_stage(
+        db,
+        store.snapshot(db),
+        far,
+        mut cache,
+        warm_rebuilt,
+        clone(warm3),
+        model,
+        metric,
+        dims,
+        mut state, "\(label)-rebuilt",
+    )
+    result.unwrap(store.close(take db))
+}
+
+// Exercises >1,024 rows in a single cluster (`CLUSTER_CHUNK_BLOCKS = 32`),
+// verifying chunk rollover at block 32, partial-chunk reopen, multi-chunk
+// zero-copy scan, and `codes_of` across chunk boundaries on merge.
+fn run_ivf_multichunk_oracle(clock: Clock, random: Random) waits {
+    let mut state = 0xc4001024u64
+    let dims = 16u64
+    let shape = vector.Shape(dims: dims, clusters: 1, steps: 1099511627776u64)
+    let (
+        take opened,
+        points,
+        _near,
+        far,
+    ) = open_far(clock, random, L2, code.describe(row_ordinal), shape)
+    let mut db = take opened
+    let mut model: Map[u64, List[i8]] = map.new()
+    // 1,100 rows in 1 cluster = 35 blocks -> chunk 0 (32 blocks = 1,024 rows) + chunk 1 (3 blocks = 76 rows).
+    let mut batch1: List[Step] = list.new()
+    for k in 0u64 .. 1100 {
+        let v = oracle_vec(mut state, dims, false)
+        let _ = map.insert(mut model, k, clone(v))
+        list.push(mut batch1, Put(k, take v))
+    }
+    write_rows(mut db, points, far, take batch1)
+    let _ = settle(mut db, far)
+
+    // Overwrite 60 rows across both chunks + delete 30 rows, then force a merge
+    // by writing enough rows to fold + merge across chunk boundaries.
+    let mut batch2: List[Step] = list.new()
+    for k in 0u64 .. 60 {
+        let id = k * 18
+        let v = oracle_vec(mut state, dims, false)
+        let _ = map.insert(mut model, id, clone(v))
+        list.push(mut batch2, Put(id, take v))
+    }
+    for k in 1020u64 .. 1050 {
+        let _ = map.remove(mut model, k)
+        list.push(mut batch2, Delete(k))
+    }
+    write_rows(mut db, points, far, take batch2)
+    let _ = settle(mut db, far)
+
+    let mut cache = vector.new_ivf_cache()
+    let warm = warm_cache_at(db, store.snapshot(db), far)
+    for qi in 0u64 .. 4 {
+        let q = oracle_vec(mut state, dims, false)
+        let want = oracle_rank_map(model, L2, q, 10, Every)
+        let (
+            e_unc,
+            e_cac,
+            e_wrm,
+        ) = ivf_look_exact_all(db, store.snapshot(db), far, mut cache, clone(warm), q, 10, Every)
+        if !same_hits(want, e_unc) || !same_hits(want, e_cac) || !same_hits(want, e_wrm) {
+            fail("ivf multichunk oracle: exact query disagreed with brute-force oracle")
+        }
+        let (
+            p_unc,
+            p_cac,
+            p_wrm,
+        ) = ivf_look_approx_all(
+            db,
+            store.snapshot(db),
+            far,
+            mut cache,
+            clone(warm),
+            q,
+            10,
+            1,
+            Every,
+        )
+        if !same_hits(p_unc, p_cac) || !same_hits(p_unc, p_wrm) {
+            fail("ivf multichunk oracle: cached vs uncached diverged across chunk boundary")
+        }
+    }
+    result.unwrap(store.close(take db))
+}
+
+/// bug: Form B single-cluster packed chunks, co-located rotations, inline
+/// shadow Blooms, or `IvfCache` per-generation slot tombstones return stale,
+/// deleted, duplicated, or mis-scored hits across single-gen, multi-gen,
+/// delete-only-gen, unstepped-tail, multi-chunk (>1024), merge, rebuild, or
+/// MVCC snapshot transitions.
+/// oracle: independent brute-force ranking over an in-memory map AND exact
+/// equivalence between uncached `query_ivf`, `query_ivf_cached`, and
+/// `query_ivf_with_cache`.
+@test
+fn ivf_packed_cache_oracle(clock: Clock, random: Random) -> Result[(), ()] waits {
+    run_ivf_oracle_regime(clock, random, 32, 4, L2, "inline-l2")
+    run_ivf_oracle_regime(clock, random, 32, 4, Dot, "inline-dot")
+    run_ivf_oracle_regime(clock, random, 300, 4, L2, "highdim-l2")
+    run_ivf_multichunk_oracle(clock, random)
+    Ok(())
+}

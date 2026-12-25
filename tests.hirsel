@@ -616,15 +616,21 @@ fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tier
     if !source_tiered {
         let catalog = result
             .unwrap(store.catalog_entries(result.unwrap(store.reader(disk)), store.snapshot(disk)))
-        let mut moved = 0u64
+        let mut blocks_moved = 0u64
+        let mut codes_rows = 0u64
         for entry in catalog {
-            if (entry.name == "far.blocks" || entry.name == "far.codes") && entry.rows != 0 {
+            if entry.name == "far.blocks" && entry.rows != 0 {
                 result.unwrap(store.set_residency(mut disk, entry.id, Tiered(compress: true)))
-                moved += 1
+                blocks_moved += 1
+            } else if entry.name == "far.codes" {
+                codes_rows += entry.rows
             }
         }
-        if moved != 2 {
-            fail("IVF residency: a published block table is empty or missing")
+        if blocks_moved != 1 {
+            fail("IVF residency: published blocks table is empty or missing")
+        }
+        if codes_rows != 0 {
+            fail("IVF residency: 32D inline-code index should not populate far.codes")
         }
     }
     // Compare the published image, then a Cold committed tail with a
@@ -666,11 +672,76 @@ fn ivf_tiered_source(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Resu
     Ok(())
 }
 
+fn high_dim_vec(dims: u64, seed: u64) -> List[i8] {
+    let mut state = seed
+    let mut out: List[i8] = list.with_capacity(dims)
+    for _ in 0u64 .. dims {
+        let drawn: u8 = int.narrow(draw(mut state) % 201)
+        let x: i64 = int.widen(drawn)
+        list.push(mut out, int.narrow(x - 100))
+    }
+    take out
+}
+
+fn ivf_residency_high_dim(d: Dir, clock: Clock, random: Random, tasks: Tasks) waits {
+    let mut name = string.with_capacity(64)
+    string.push(mut name, "ivf-residency-hd-")
+    let directory = result.unwrap(host.mkdtemp(d, mut name))
+    let mut overrides = store.default_settings()
+    overrides.resident_limit = Some(300000000)
+    let options = store.writer_opening(Directory, 2147483648, overrides)
+    let dims = 320u64
+    let shape = vector.Shape(dims: dims, clusters: 4, steps: 1099511627776u64)
+    let ordinal = code.describe(row_ordinal)
+    let mut disk = result.unwrap(store.open(tasks, directory, clock, random, options))
+    let (points, _, take far) = bind_far(mut disk, Migrate, L2, ordinal, shape)
+    let (
+        take opened,
+        memory_points,
+        _,
+        take memory_far,
+    ) = open_far(clock, random, L2, ordinal, shape)
+    let mut memory = take opened
+    let mut seed: List[Step] = list.new()
+    for k in 0u64 .. 96 {
+        list.push(mut seed, Put(k, high_dim_vec(dims, 0x3200u64 + k)))
+    }
+    write_rows(mut disk, points, far, clone(seed))
+    write_rows(mut memory, memory_points, memory_far, take seed)
+    let _ = settle(mut disk, far)
+    let _ = settle(mut memory, memory_far)
+    let catalog = result
+        .unwrap(store.catalog_entries(result.unwrap(store.reader(disk)), store.snapshot(disk)))
+    let mut moved = 0u64
+    for entry in catalog {
+        if (entry.name == "far.blocks" || entry.name == "far.codes") && entry.rows != 0 {
+            result.unwrap(store.set_residency(mut disk, entry.id, Tiered(compress: true)))
+            moved += 1
+        }
+    }
+    if moved != 2 {
+        fail("IVF residency (high-dim): both far.blocks and far.codes must be populated")
+    }
+    let q = high_dim_vec(dims, 0x9999u64)
+    equal_ivf(ivf_disk_result(disk, far, q), far_look(memory, memory_far, q, IVF_K, 16))
+    let _ = result.unwrap(store.checkpoint(mut disk))
+    result.unwrap(store.close(take disk))
+    let mut reopened = result.unwrap(store.open(tasks, directory, clock, random, options))
+    let (_, _, take reopened_far) = bind_far(mut reopened, Open, L2, ordinal, shape)
+    equal_ivf(
+        ivf_disk_result(reopened, reopened_far, q),
+        far_look(memory, memory_far, q, IVF_K, 16),
+    )
+    result.unwrap(store.close(take reopened))
+    result.unwrap(store.close(take memory))
+}
+
 /// bug: an IVF query can use the source residency for its block reads and skip the block pager.
 /// oracle: published-image hits and exact scores from the same IVF query on a Memory twin.
 @test
 fn ivf_tiered_blocks(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
     ivf_residency(d, clock, random, tasks, false)
+    ivf_residency_high_dim(d, clock, random, tasks)
     Ok(())
 }
 

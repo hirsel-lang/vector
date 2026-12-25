@@ -26,6 +26,7 @@ jobs:
         hirsel.ai/vector@1/tests/exact_charges
         hirsel.ai/vector@1/tests/exact_top_k
         hirsel.ai/vector@1/tests/extremes
+        hirsel.ai/vector@1/tests/flat_slab_oracle
         hirsel.ai/vector@1/tests/ivf_bounds
         hirsel.ai/vector@1/tests/ivf_code_change
         hirsel.ai/vector@1/tests/ivf_demoted_source
@@ -35,6 +36,7 @@ jobs:
         hirsel.ai/vector@1/tests/ivf_lineage_release
         hirsel.ai/vector@1/tests/ivf_merge_page
         hirsel.ai/vector@1/tests/ivf_old_layout
+        hirsel.ai/vector@1/tests/ivf_packed_cache_oracle
         hirsel.ai/vector@1/tests/ivf_power_cut
         hirsel.ai/vector@1/tests/ivf_recall
         hirsel.ai/vector@1/tests/ivf_refine_reads
@@ -47,4 +49,4 @@ jobs:
         hirsel.ai/vector@1/tests/prefilter
         hirsel.ai/vector@1/tests/quantized_quality
         hirsel.ai/vector@1/tests/visible_embeddings
-      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 24}'
+      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 26}'

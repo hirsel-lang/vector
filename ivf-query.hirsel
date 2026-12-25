@@ -101,18 +101,30 @@ fn exact_scan[K, V](
     filter: Filter,
 ) -> Result[List[Hit[K]], Error] {
     let mut best: List[Hit[K]] = list.new()
+    if k == 0 {
+        return Ok(take best)
+    }
+    let prepared = prepare(v.metric, q)
     let mut rows = store.range(tx, v.source, Unbounded, Unbounded) ?=> |e| Store(e)
     while let Some((take key, take value)) = (store.next_in(tx, mut rows) ?=> |e| Store(e)) {
         if !allows(filter, v.ordinal, key) {
             continue
         }
         let raw = exact_code(v, key, value)?
-        keep(mut best, k, Hit(key: take key, score: score(v.metric, q, raw)))
+        keep(mut best, k, Hit(key: take key, score: score_prepared_i8(prepared, raw)))
     }
     Ok(take best)
 }
 
 fn holds(sorted: List[Bytes], key: Bytes) -> bool {
+    let n = list.len(sorted)
+    if n == 0 {
+        return false
+    }
+    if list.compare_bytes(key, sorted[0]) == Less
+        || list.compare_bytes(key, sorted[n - 1]) == Greater {
+        return false
+    }
     match std.list.binary_search_by(
         sorted,
         fn(x) -> Order {
@@ -362,20 +374,21 @@ type Pair {
 
 // Every published generation's non-empty clusters, the older generation
 // first, then the lower cluster, and a heap of their ranks: the least rank
-// is the nearest centroid's, and of equal ones the first pair's. A rank is
-// the centroid's negated score, below 2^29 at MAX_PADDED dimensions, over
-// the pair's position. A query takes few of many clusters, so it pops those
-// it reads rather than sort all of them.
+// is the nearest centroid's, and of equal ones the first pair's.
 type Ranking {
     pairs: List[Pair],
     waiting: Heap[i64]
 }
 
-fn ranked_pairs(plans: List[GenPlan], lineals: List[Lineal], clusters: u64) -> Ranking {
+fn ranked_pairs(
+    plans: List[CachedPlan],
+    scores_by_lineal: List[List[i64]],
+    clusters: u64,
+) -> Ranking {
     let mut pairs: List[Pair] = list.with_capacity(clusters)
     let mut waiting: Heap[i64] = heap.new()
     for p in 0u64 .. list.len(plans) {
-        let scores = view lineals[plans[p].lineage].scores
+        let scores = view scores_by_lineal[plans[p].lineage]
         let fills = view plans[p].fills
         for c in 0u64 .. list.len(fills) {
             if fills[c] != 0 {
@@ -397,38 +410,408 @@ fn allowed_bytes[K, V](v: Ivf[K, V], filter: Filter, key: Bytes) -> Result[bool,
     Ok(allows(filter, v.ordinal, decoded))
 }
 
-// Whether a generation newer than position `from` of `ids` places `key`.
+// Whether a generation newer than position `from` of `ids` places `key`,
+// using each newer generation's inline Bloom filter before touching `places`.
 fn shadowed[K, V](
     tx: store.Tx,
     v: Ivf[K, V],
     ids: List[u32],
+    blooms: List[Bytes],
     from: u64,
     key: Bytes,
 ) -> Result[bool, store.Error] {
     for j in from + 1 .. list.len(ids) {
-        if store.contains(tx, v.tables.places, (ids[j], clone(key)))? {
-            return Ok(true)
+        if bloom_may_contain(blooms[j], key) {
+            if store.contains(tx, v.tables.places, (ids[j], clone(key)))? {
+                return Ok(true)
+            }
         }
     }
     Ok(false)
 }
 
-// A lineage some published generation encodes under, read and scored
-// against the query once however many generations share it.
-type Lineal {
-    id: Option[u32],
-    trained: Trained,
-    scores: List[i64]
+// Validation key for an `IvfCache`: uniquely identifies the Store, table,
+// index shape/metric/code revision, and exact published MVCC generation set.
+type CacheStamp: codec + key + shareable + send {
+    store_id: store.StoreId,
+    blocks_id: u32,
+    made: Made,
+    image: Option[(u64, u8)],
+    generations: List[(u32, u64, u64, u64)]
 }
 
-// One published generation as a query plans it: its position among the
-// projection's generations, its lineage's position in the query's list of
-// lineages, and each of its clusters' row count.
-type GenPlan {
+type CachedLineal: shareable + send {
+    id: Option[u32],
+    trained: Trained
+}
+
+type CachedPlan: shareable + send {
     id: u32,
     at: u64,
     lineage: u64,
-    fills: List[u32]
+    fills: List[u32],
+    cluster_offsets: List[u64],
+    tombstones: Option[Bytes]
+}
+
+fn tomb_new(n_bits: u64) -> Bytes {
+    let mut b: Bytes = list.new()
+    list.fill(mut b, (n_bits + 7) / 8, 0u8)
+    take b
+}
+
+fn tomb_set(mut b: Bytes, bit: u64) {
+    let byte = bit >> 3
+    if byte < list.len(b) {
+        b[byte] = b[byte] | (1u8 << int.narrow(bit & 7))
+    }
+}
+
+fn tomb_get(b: Bytes, bit: u64) -> bool {
+    let byte = bit >> 3
+    byte < list.len(b) && (b[byte] & (1u8 << int.narrow(bit & 7))) != 0
+}
+
+type CachedGens: shareable + send {
+    stamp: CacheStamp,
+    lineals: List[CachedLineal],
+    plans: List[CachedPlan],
+    ids: List[u32],
+    blooms: List[Bytes],
+    indexed: u64,
+    clusters: u64
+}
+
+// Generation-keyed cache of decoded centroids, rotated centroids, cluster
+// fills, and exact per-generation slot tombstone bitsets. Automatically
+// invalidates on any generation publish, merge, rebuild, or MVCC snapshot
+// change; `shareable + send` so one warmed cache can be shared across many
+// concurrent reader looks with zero copying.
+pub opaque type IvfCache: shareable + send {
+    inner: Option[Arc[CachedGens]]
+}
+
+pub fn new_ivf_cache() -> IvfCache {
+    IvfCache(inner: None)
+}
+
+fn cache_stamp[K, V](v: Ivf[K, V], made: Made, projection: store.Projection) -> CacheStamp {
+    let (store_id, blocks_id) = store.table_identity(v.tables.blocks)
+    let img = match projection.image {
+        Some(im) => Some((im.position, im.slot)),
+        None => None,
+    }
+    let mut gens: List[(u32, u64, u64, u64)] = list.with_capacity(list.len(projection.generations))
+    for g in projection.generations {
+        list.push(mut gens, (g.id, g.from, g.to, g.rows))
+    }
+    CacheStamp(
+        store_id: store_id,
+        blocks_id: blocks_id,
+        made: clone(made),
+        image: img,
+        generations: take gens,
+    )
+}
+
+fn stamp_matches[K, V](stamp: CacheStamp, v: Ivf[K, V], projection: store.Projection) -> bool {
+    let (store_id, blocks_id) = store.table_identity(v.tables.blocks)
+    if stamp.store_id != store_id || stamp.blocks_id != blocks_id {
+        return false
+    }
+    if stamp.made.dims != v.dims || stamp.made.metric != v.metric {
+        return false
+    }
+    let rev_ok = match code.revision(v.extract) {
+        Some(hash) => list.compare_bytes(stamp.made.code, hash) == Equal,
+        None => list.len(stamp.made.code) == 0,
+    }
+    if !rev_ok {
+        return false
+    }
+    let img_ok = match (stamp.image, projection.image) {
+        (Some((sp, ss)), Some(im)) => sp == im.position && ss == im.slot,
+        (None, None) => true,
+        _ => false,
+    }
+    if !img_ok || list.len(stamp.generations) != list.len(projection.generations) {
+        return false
+    }
+    for i in 0u64 .. list.len(stamp.generations) {
+        let (gid, gfrom, gto, grows) = stamp.generations[i]
+        let g = view projection.generations[i]
+        if gid != g.id || gfrom != g.from || gto != g.to || grows != g.rows {
+            return false
+        }
+    }
+    true
+}
+
+fn cluster_offsets_of(fills: List[u32]) -> (List[u64], u64) {
+    let mut offsets: List[u64] = list.with_capacity(list.len(fills))
+    let mut acc = 0u64
+    for f in fills {
+        list.push(mut offsets, acc)
+        acc += int.widen(f)
+    }
+    (take offsets, acc)
+}
+
+// Builds exact 1-bit-per-slot tombstone masks for every older generation plan
+// against all newer published generations (including delete-only generations).
+fn build_tombstones[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    ids: List[u32],
+    blooms: List[Bytes],
+    mut plans: List[CachedPlan],
+) -> Result[(), store.Error] {
+    let m = list.len(ids)
+    if m <= 1 {
+        return Ok(())
+    }
+    let mut has_older = false
+    let mut bits_list: List[Option[Bytes]] = list.with_capacity(list.len(plans))
+    for p in 0u64 .. list.len(plans) {
+        if plans[p].at + 1 < m {
+            let mut total = 0u64
+            for f in plans[p].fills {
+                total += int.widen(f)
+            }
+            if total != 0 {
+                has_older = true
+            }
+            list.push(mut bits_list, Some(tomb_new(total)))
+        } else {
+            list.push(mut bits_list, None)
+        }
+    }
+    if !has_older {
+        return Ok(())
+    }
+    for j in 1u64 .. m {
+        let gen = ids[j]
+        let mut cursor = store.range(
+            tx,
+            v.tables.places,
+            Included((gen, list.new())),
+            Excluded((gen + 1, list.new())),
+        )?
+        let mut batch: List[Bytes] = list.with_capacity(512)
+        loop {
+            list.clear(mut batch)
+            while list.len(batch) < 512 {
+                let Some(((_, take key), _)) = store.next_in(tx, mut cursor)? else {
+                    break
+                }
+                list.push(mut batch, take key)
+            }
+            if list.len(batch) == 0 {
+                break
+            }
+            for p in 0u64 .. list.len(plans) {
+                if plans[p].at >= j {
+                    continue
+                }
+                let plan_id = plans[p].id
+                let plan_at = plans[p].at
+                let mut lookups: List[(u32, Bytes)] = list.new()
+                for key in batch {
+                    if bloom_may_contain(blooms[plan_at], key) {
+                        list.push(mut lookups, (plan_id, clone(key)))
+                    }
+                }
+                if list.len(lookups) == 0 {
+                    continue
+                }
+                let found = store.fetch_many(tx, v.tables.places, lookups)?
+                if let Some(mut bits) = bits_list[p] {
+                    for item in found {
+                        if let Some(At(_, cluster, slot)) = item {
+                            let c_at: u64 = int.widen(cluster)
+                            if c_at < list.len(plans[p].cluster_offsets) {
+                                let bit = plans[p].cluster_offsets[c_at] + int.widen(slot)
+                                tomb_set(mut bits, bit)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for p in 0u64 .. list.len(plans) {
+        plans[p].tombstones = replace(mut bits_list[p], None)
+    }
+    Ok(())
+}
+
+// Loads published generation metadata, co-located lineages, fills, inline
+// Blooms, and (when `with_tombstones`) exact slot tombstones. Returns None
+// when any published generation was made under another `code`, `dims`, or
+// metric (signalling `exact_scan` fallback).
+fn load_gens[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    now: Made,
+    projection: store.Projection,
+    with_tombstones: bool,
+) -> Result[Option[CachedGens], Error] {
+    let stamp = cache_stamp(v, clone(now), clone(projection))
+    let expected = Some(clone(now))
+    let mut ids: List[u32] = list.with_capacity(list.len(projection.generations))
+    for held in projection.generations {
+        list.push(mut ids, held.id)
+    }
+    let mut lineals: List[CachedLineal] = list.new()
+    let mut plans: List[CachedPlan] = list.new()
+    let mut blooms: List[Bytes] = list.new()
+    let mut indexed = 0u64
+    let mut clusters = 0u64
+    if list.len(ids) == 1 {
+        let generation = ids[0]
+        if let Some(meta) = store.fetch(tx, v.tables.gens, generation) ?=> |e| Store(e) {
+            if meta.made != expected {
+                return Ok(None)
+            }
+            let t = lineage_of(tx, v, meta.lineage) ?=> |e| Store(e)
+            let count = t.clusters
+            list.push(mut lineals, CachedLineal(id: meta.lineage, trained: take t))
+            let (
+                take fills,
+                take bloom,
+            ) = fills_and_bloom_of(tx, v, generation, count) ?=> |e| Store(e)
+            for filled in fills {
+                if filled != 0 {
+                    indexed += int.widen(filled)
+                    clusters += 1
+                }
+            }
+            let (take offsets, _) = cluster_offsets_of(fills)
+            list.push(mut blooms, take bloom)
+            list.push(
+                mut plans,
+                CachedPlan(
+                    id: generation,
+                    at: 0,
+                    lineage: 0,
+                    fills: take fills,
+                    cluster_offsets: take offsets,
+                    tombstones: None,
+                ),
+            )
+        } else {
+            let empty_b: Bytes = list.new()
+            list.push(mut blooms, take empty_b)
+        }
+    } else if list.len(ids) > 1 {
+        let metas = store.fetch_many(tx, v.tables.gens, ids) ?=> |e| Store(e)
+        let fill_rows = store.fetch_many(tx, v.tables.fills, ids) ?=> |e| Store(e)
+        let mut active_gens: List[(u64, u32, Option[u32])] = list.new()
+        let mut lineage_ids: List[u32] = list.new()
+        let mut has_untrained = false
+        for gi in 0u64 .. list.len(ids) {
+            if let Some(raw) = view fill_rows[gi] {
+                let (_, take bloom) = parse_fills_pairs(raw) ?=> |e| Store(e)
+                list.push(mut blooms, take bloom)
+            } else {
+                list.push(mut blooms, list.new())
+            }
+            let Some(meta) = view metas[gi] else {
+                continue
+            }
+            if meta.made != expected {
+                return Ok(None)
+            }
+            list.push(mut active_gens, (gi, ids[gi], meta.lineage))
+            if let Some(lid) = meta.lineage {
+                let mut seen = false
+                for held in lineage_ids {
+                    if held == lid {
+                        seen = true
+                        break
+                    }
+                }
+                if !seen {
+                    list.push(mut lineage_ids, lid)
+                }
+            } else {
+                has_untrained = true
+            }
+        }
+        let lineage_rows = store.fetch_many(tx, v.tables.lineages, lineage_ids) ?=> |e| Store(e)
+        for li in 0u64 .. list.len(lineage_ids) {
+            let Some(found) = view lineage_rows[li] else {
+                return Error(Store(MigrationFault))
+            }
+            let t = decode_lineage(Some(lineage_ids[li]), v.dims, v.padded, found) ?=> |e| Store(e)
+            list.push(mut lineals, CachedLineal(id: Some(lineage_ids[li]), trained: take t))
+        }
+        if has_untrained {
+            let t = untrained(v.dims)
+            list.push(mut lineals, CachedLineal(id: None, trained: take t))
+        }
+        for ai in 0u64 .. list.len(active_gens) {
+            let (gi, generation, lineage_id) = active_gens[ai]
+            let mut of = 0u64
+            for j in 0u64 .. list.len(lineals) {
+                if lineals[j].id == lineage_id {
+                    of = j
+                    break
+                }
+            }
+            let count = lineals[of].trained.clusters
+            let mut fills: List[u32] = list.new()
+            list.fill(mut fills, count, 0u32)
+            if let Some(raw) = view fill_rows[gi] {
+                let (take parsed, _) = parse_fills(raw, count) ?=> |e| Store(e)
+                fills = take parsed
+                for filled in fills {
+                    if filled != 0 {
+                        indexed += int.widen(filled)
+                        clusters += 1
+                    }
+                }
+            }
+            let (take offsets, _) = cluster_offsets_of(fills)
+            list.push(
+                mut plans,
+                CachedPlan(
+                    id: generation,
+                    at: gi,
+                    lineage: of,
+                    fills: take fills,
+                    cluster_offsets: take offsets,
+                    tombstones: None,
+                ),
+            )
+        }
+    }
+    if with_tombstones {
+        build_tombstones(tx, v, ids, blooms, mut plans) ?=> |e| Store(e)
+    }
+    Ok(Some(CachedGens(
+        stamp: take stamp,
+        lineals: take lineals,
+        plans: take plans,
+        ids: take ids,
+        blooms: take blooms,
+        indexed: indexed,
+        clusters: clusters,
+    )))
+}
+
+// Warms an immutable `IvfCache` for `v` at `tx`'s current published snapshot.
+// The returned cache is `shareable + send` and can be shared across concurrent
+// readers via `query_ivf_with_cache` or auto-refreshed via `query_ivf_cached`.
+pub fn warm_ivf_cache[K, V](tx: store.Tx, v: Ivf[K, V]) -> Result[IvfCache, Error] {
+    let projection = store.projection_row(tx, v.decl) ?=> |e| Store(e)
+    if option.is_none(projection.image) {
+        return Ok(new_ivf_cache())
+    }
+    let Some(take built) = load_gens(tx, v, made_now(v), projection, true)? else {
+        return Ok(new_ivf_cache())
+    }
+    Ok(IvfCache(inner: Some(arc.new(take built))))
 }
 
 fn ceil_div(a: u64, b: u64) -> u64 {
@@ -444,8 +827,7 @@ fn widening(rows: u64, passing: u64) -> u64 {
 
 // Whether a filter that sets `passing` bits leaves a budget of `wide`
 // clusters no more than one rerank's rows short of the whole index (README
-// "Filtered plans"). The budget reads `wide` of the `clusters` non-empty
-// clusters, or as many as `k` allowed rows take.
+// "Filtered plans").
 fn reads_nearly_all(rows: u64, clusters: u64, k: u64, wide: u64, passing: u64) -> bool {
     let allowed = order.min(passing, rows)
     let by_probes = ceil_div(rows * order.min(clusters, wide), clusters)
@@ -453,12 +835,10 @@ fn reads_nearly_all(rows: u64, clusters: u64, k: u64, wide: u64, passing: u64) -
     rows - order.min(rows, order.max(by_probes, by_hits)) <= order.min(RERANK * k, allowed)
 }
 
-// Blocks one read of runs takes at most, past its first cluster.
+// Blocks one batch of chunks takes at most, past its first cluster.
 const READ_BLOCKS: u64 = 1024
 
-// A block a query has read: its generation's position among the
-// projection's, the block's place there and the slots it holds, its run's
-// position among the runs read, and where it lies in that run.
+// A block a high-dim (`!inline_codes(dims)`) query has read from `.blocks`.
 type Lot {
     at: u64,
     generation: u32,
@@ -467,18 +847,17 @@ type Lot {
     count: u64,
     run: u64,
     from: u64,
-    to: u64
+    to: u64,
+    tombstoned: bool
 }
 
-// A slot whose code a query may score, and the most its score can be.
+// A slot whose code a high-dim query may score, and the most its score can be.
 type Kept {
     slot: u64,
     bound: f64
 }
 
-// The kept slots of one code section: its block's position among the blocks
-// read, its position there, its slots' first position among the kept and their
-// number, and the highest of their bounds.
+// The kept slots of one code section (`!inline_codes(dims)`).
 type Section {
     lot: u64,
     part: u64,
@@ -497,14 +876,173 @@ fn run_at(runs: List[Option[Bytes]], i: u64) -> Result[View[Bytes], Error] in ru
     }
 }
 
-// Scores the kept slots of `sections`, whose codes one fetch_many reads,
-// exactly, but for those whose bound is below the bar, and admits each that no
-// newer row of its key masks. Returns whether it admitted a row.
+// Lazily prepares the RaBitQ 4-bit LUT probe for `(lineal, cluster)` using
+// the co-located rotated centroid already held in memory (zero `.rotated`
+// Store reads).
+fn ensure_probe[K, V](
+    v: Ivf[K, V],
+    q: List[i8],
+    lineal: CachedLineal,
+    c_score: i64,
+    cluster: u64,
+    m: f64,
+    mut rotated_q: List[i32],
+    mut residual: List[i32],
+    mut luts: Bytes,
+    mut prepared_l2: Option[Prepared],
+    mut probe: Option[Probe],
+) -> Result[(), Error] {
+    if option.is_some(view probe) {
+        return Ok(())
+    }
+    if list.len(rotated_q) == 0 {
+        rotated_q = rotate_once_half(q, v.padded)
+        list.fill(mut residual, v.padded, 0i32)
+        list.fill(mut luts, v.padded * 4, 0u8)
+    }
+    let d2 = match v.metric {
+        L2 => 0 - c_score,
+        Dot => {
+            if let None = view prepared_l2 {
+                prepared_l2 = Some(prepare(L2, q))
+            }
+            let Some(prep_l2) = view prepared_l2 else {
+                return Error(Store(MigrationFault))
+            }
+            0 - score_prepared(prep_l2, code_at(lineal.trained.centroids, cluster, v.dims))
+        },
+    }
+    let rot_c = rotated_at(lineal.trained, cluster, v.padded)
+    probe = Some(probe_of(m, c_score, d2, rotated_q, rot_c, v.padded, mut residual, mut luts))
+    Ok(())
+}
+
+// Scans one zero-copy borrowed cluster chunk (`inline_codes(v.dims)`): runs
+// RaBitQ FastScan + 1-bit upper-bound pruning and exact AVX2 reranking
+// directly over the borrowed slab bytes without copying blocks or reading
+// `.codes`.
+fn scan_inline_chunk[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    prepared: Prepared,
+    q: List[i8],
+    ids: List[u32],
+    blooms: List[Bytes],
+    changed: List[Bytes],
+    plan: CachedPlan,
+    lineal: CachedLineal,
+    c_score: i64,
+    cluster: u64,
+    first_blk: u32,
+    n_blks: u32,
+    filled: u32,
+    chunk_raw: Bytes,
+    filter: Filter,
+    prune: bool,
+    m: f64,
+    pairs: u64,
+    mut rotated_q: List[i32],
+    mut residual: List[i32],
+    mut luts: Bytes,
+    mut prepared_l2: Option[Prepared],
+    mut sums: Bytes,
+    mut over: Inline[f32, 32],
+    mut probe: Option[Probe],
+    mut best: Best,
+    mut found: bool,
+) -> Result[(), Error] {
+    let n_blks_u64: u64 = int.widen(n_blks)
+    let has_tombstones = option.is_some(view plan.tombstones)
+    let has_changed = list.len(changed) != 0
+    let check_newer = !has_tombstones && plan.at + 1 < list.len(ids)
+    let cluster_base = plan.cluster_offsets[cluster]
+    for bi in 0u64 .. n_blks_u64 {
+        let blk: u32 = first_blk + int.narrow(bi)
+        let count = block_count(filled, blk)
+        let Some((b_from, b_to)) = chunk_block_bounds(chunk_raw, n_blks_u64, bi) else {
+            return Error(Store(MigrationFault))
+        }
+        let raw = list.slice(chunk_raw, b_from, b_to)
+        if list.len(raw) < keys_at(v.padded, v.dims, count) {
+            return Error(Store(MigrationFault))
+        }
+        let mut hits = 4294967295u64 >> int.narrow(BATCH - count)
+        let worst = bar_of(best)
+        if let (true, Some(bar_i64)) = (prune, worst) {
+            ensure_probe(
+                v,
+                q,
+                lineal,
+                c_score,
+                cluster,
+                m,
+                mut rotated_q,
+                mut residual,
+                mut luts,
+                mut prepared_l2,
+                mut probe,
+            )?
+            if let Some(p) = view probe {
+                let signs = list.slice(raw, signs_at(count), head_bytes(v.padded, count))
+                scan_block(signs, luts, pairs, mut sums)
+                let floor = 0.0f32 - narrow_up(p.centre - float.from_int(bar_i64))
+                hits = hits & bound_block(raw, count, sums, p, floor, mut over)
+            }
+        }
+        let c_base = codes_at(v.padded, count)
+        let blk_slot_base = cluster_base + int.widen(blk) * BATCH
+        while hits != 0 {
+            let slot: u64 = int.widen(int.trailing_zeros(hits))
+            hits = hits & (hits - 1)
+            if let Some(tomb) = view plan.tombstones {
+                if tomb_get(tomb, blk_slot_base + slot) {
+                    continue
+                }
+            }
+            let bar = bar_of(best)
+            if let (Some(p), Some(w)) = (view probe, bar) {
+                let past: f64 = float.widen(over[slot % 4 * 8 + slot / 4])
+                if float.lt(p.centre + past, to_f64(w)) {
+                    continue
+                }
+            }
+            if let Only(_) = filter {
+                let key = slot_key(raw, v.padded, v.dims, count, slot)
+                if !allowed_bytes(v, filter, key)? {
+                    continue
+                }
+            }
+            let near = score_prepared_at(prepared, raw, c_base + slot * v.dims)
+            if let Some(w) = bar {
+                if near < w {
+                    continue
+                }
+            }
+            let key = slot_key(raw, v.padded, v.dims, count, slot)
+            if bar == Some(near) && !enters(best, near, key) {
+                continue
+            }
+            if has_changed && holds(changed, key) {
+                continue
+            }
+            if check_newer && (shadowed(tx, v, ids, blooms, plan.at, key) ?=> |e| Store(e)) {
+                continue
+            }
+            found = true
+            admit(mut best, near, key)
+        }
+    }
+    Ok(())
+}
+
+// Scores the kept slots of `sections` for high-dim (`!inline_codes(dims)`),
+// whose codes one `fetch_many` reads, and admits each unmasked row.
 fn score_kept[K, V](
     tx: store.Tx,
     v: Ivf[K, V],
     q: Prepared,
     ids: List[u32],
+    blooms: List[Bytes],
     changed: List[Bytes],
     runs: List[Option[Bytes]],
     lots: List[Lot],
@@ -522,6 +1060,7 @@ fn score_kept[K, V](
         list.push(mut wanted, (lot.generation, lot.cluster, lot.blk, int.narrow(s.part)))
     }
     let codes = store.fetch_many(tx, v.tables.codes, wanted) ?=> |e| Store(e)
+    let has_changed = list.len(changed) != 0
     let mut admitted = false
     for i in 0u64 .. list.len(sections) {
         let s = view sections[i]
@@ -530,6 +1069,7 @@ fn score_kept[K, V](
         }
         let lot = view lots[s.lot]
         let block = list.slice(run_at(runs, lot.run)?, lot.from, lot.to)
+        let check_newer = !lot.tombstoned && lot.at + 1 < list.len(ids)
         for j in s.from .. s.from + s.count {
             let c = view kept[j]
             let bar = bar_of(best)
@@ -548,11 +1088,10 @@ fn score_kept[K, V](
                     continue
                 }
             }
-            let key = slot_key(block, v.padded, lot.count, c.slot)
-            // A tie with the bar changes nothing unless the row is one of the k best.
+            let key = slot_key(block, v.padded, v.dims, lot.count, c.slot)
             if bar == Some(near) && !enters(best, near, key)
-                || holds(changed, key)
-                || (shadowed(tx, v, ids, lot.at, key) ?=> |e| Store(e)) {
+                || has_changed && holds(changed, key)
+                || check_newer && (shadowed(tx, v, ids, blooms, lot.at, key) ?=> |e| Store(e)) {
                 continue
             }
             admitted = true
@@ -570,14 +1109,12 @@ fn step_of(high: f64, bar: f64, scale: f64) -> u64 {
     float.to_bits64((high - bar) * scale + 4503599627370496.0) & (STEPS - 1)
 }
 
-// Scores the kept slots whose bound reaches the bar, the sections of the
-// highest bounds first: rounds of at least r, 4r, 16r, ... slots, each against
-// the bar the rounds before it left. The list holds r rows already.
 fn score_best[K, V](
     tx: store.Tx,
     v: Ivf[K, V],
     q: Prepared,
     ids: List[u32],
+    blooms: List[Bytes],
     changed: List[Bytes],
     runs: List[Option[Bytes]],
     lots: List[Lot],
@@ -625,7 +1162,7 @@ fn score_best[K, V](
                 }
             }
         }
-        let _ = score_kept(tx, v, q, ids, changed, runs, lots, kept, round, mut best)?
+        let _ = score_kept(tx, v, q, ids, blooms, changed, runs, lots, kept, round, mut best)?
         waiting = take rest
         wanted *= 4
     }
@@ -638,19 +1175,7 @@ pub const DEFAULT_PROBES: u32 = 16
 
 // The `k` rows nearest `q` among the rows `tx` sees, nearest first, with
 // exact scores; equal scores rank in increasing primary key order, as in
-// form A. One probe budget covers every published generation: each
-// distinct lineage's centroids are scored against `q` once, the non-empty
-// (generation, cluster) pairs are ranked together, best first, and the
-// query reads at least `probes` of them, `probes` widened by a filter's
-// selectivity, and past those until `k` allowed rows are found or the
-// pairs run out. The tail's rows are scored exactly. Until RERANK * k rows
-// are held, every allowed row of a probed cluster is scored exactly from
-// its code; after that only the rows whose 1-bit upper bound reaches the
-// worst score held. No query of a published image reads the source.
-// With no image to read, or when a generation was made under another `code`,
-// `dims` or metric, every row is scored exactly from the source. A filter with no
-// bit set returns no hits and reads nothing. A row `filter` does not allow
-// is skipped before it is scored (Store 3.3).
+// form A.
 pub fn query_ivf[K, V](
     tx: store.Tx,
     v: Ivf[K, V],
@@ -659,7 +1184,7 @@ pub fn query_ivf[K, V](
     probes: u32,
     filter: Filter,
 ) -> Result[List[Hit[K]], Error] {
-    search(tx, v, q, k, Some(probes), filter)
+    search_uncached(tx, v, q, k, Some(probes), filter)
 }
 
 // The answer form A's `query` gives, read from the index: every cluster is
@@ -671,10 +1196,106 @@ pub fn query_ivf_exact[K, V](
     k: u64,
     filter: Filter,
 ) -> Result[List[Hit[K]], Error] {
-    search(tx, v, q, k, None, filter)
+    search_uncached(tx, v, q, k, None, filter)
 }
 
-fn search[K, V](
+// Same as `query_ivf`, reusing and auto-refreshing `cache` across generation
+// transitions, merges, rebuilds, and MVCC snapshots.
+pub fn query_ivf_cached[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    mut cache: IvfCache,
+    q: List[i8],
+    k: u64,
+    probes: u32,
+    filter: Filter,
+) -> Result[List[Hit[K]], Error] {
+    search_cached(tx, v, mut cache, q, k, Some(probes), filter)
+}
+
+// Same as `query_ivf_exact`, reusing and auto-refreshing `cache`.
+pub fn query_ivf_exact_cached[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    mut cache: IvfCache,
+    q: List[i8],
+    k: u64,
+    filter: Filter,
+) -> Result[List[Hit[K]], Error] {
+    search_cached(tx, v, mut cache, q, k, None, filter)
+}
+
+// Same as `query_ivf`, borrowing an already-warmed `IvfCache` immutably (for
+// concurrent reader looks sharing one `Arc`). Falls back transparently to live
+// metadata if the snapshot's generations have moved past `cache`.
+pub fn query_ivf_with_cache[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    cache: IvfCache,
+    q: List[i8],
+    k: u64,
+    probes: u32,
+    filter: Filter,
+) -> Result[List[Hit[K]], Error] {
+    search_with_cache(tx, v, cache, q, k, Some(probes), filter)
+}
+
+// Same as `query_ivf_exact`, borrowing an already-warmed `IvfCache` immutably.
+pub fn query_ivf_exact_with_cache[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    cache: IvfCache,
+    q: List[i8],
+    k: u64,
+    filter: Filter,
+) -> Result[List[Hit[K]], Error] {
+    search_with_cache(tx, v, cache, q, k, None, filter)
+}
+
+// Reads the unprojected tail using AVX2 SIMD scoring; returns None when the
+// projection has no image (caller falls back to `exact_scan`).
+fn read_tail_rows[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    prepared: Prepared,
+    k: u64,
+    filter: Filter,
+    mut best: Best,
+) -> Result[Option[List[Bytes]], Error] {
+    let mut changed: List[Bytes] = list.new()
+    let mut resume: Option[Bytes] = None
+    loop {
+        let read = store.read_tail(
+            tx,
+            v.decl,
+            v.source,
+            resume,
+            store.Limits(rows: READ_ROWS, byte_limit: READ_BYTES, postings: 4096),
+        )
+            ?=> |e| Store(e)
+        let Some(take page) = take read else {
+            return Ok(None)
+        }
+        let store.Tail(rows: take found, next: take after) = take page
+        for (key, value) in found {
+            let encoded = key_bytes(v, key)
+            if let Some(present) = view value {
+                if k != 0 && allows(filter, v.ordinal, key) {
+                    let raw = exact_code(v, key, present)?
+                    admit(mut best, score_prepared_i8(prepared, raw), encoded)
+                }
+            }
+            list.push(mut changed, take encoded)
+        }
+        let Some(take at) = take after else {
+            break
+        }
+        resume = Some(take at)
+    }
+    Ok(Some(take changed))
+}
+
+fn search_uncached[K, V](
     tx: store.Tx,
     v: Ivf[K, V],
     q: List[i8],
@@ -697,155 +1318,148 @@ fn search[K, V](
         None => k,
     }
     let mut best = no_rows(k, r)
-    let mut changed: List[Bytes] = list.new()
-    let mut resume: Option[Bytes] = None
-    loop {
-        let read = store.read_tail(
-            tx,
-            v.decl,
-            v.source,
-            resume,
-            store.Limits(rows: READ_ROWS, byte_limit: READ_BYTES, postings: 4096),
-        )
-            ?=> |e| Store(e)
-        let Some(take page) = take read else {
-            return exact_scan(tx, v, q, k, filter)
-        }
-        let store.Tail(rows: take found, next: take after) = take page
-        for (key, value) in found {
-            let encoded = key_bytes(v, key)
-            if let Some(present) = view value {
-                if k != 0 && allows(filter, v.ordinal, key) {
-                    let raw = exact_code(v, key, present)?
-                    admit(mut best, score(v.metric, q, raw), encoded)
-                }
-            }
-            list.push(mut changed, take encoded)
-        }
-        let Some(take at) = take after else {
-            break
-        }
-        resume = Some(take at)
+    let prepared = prepare(v.metric, q)
+    let Some(changed) = read_tail_rows(tx, v, prepared, k, filter, mut best)? else {
+        return exact_scan(tx, v, q, k, filter)
     }
     if k == 0 {
         return Ok(list.new())
     }
-    let prepared = prepare(v.metric, q)
-    let now = Some(made_now(v))
     let projection = store.projection_row(tx, v.decl) ?=> |e| Store(e)
-    let mut ids: List[u32] = list.new()
-    for held in projection.generations {
-        list.push(mut ids, held.id)
+    let Some(gens) = load_gens(tx, v, made_now(v), projection, false)? else {
+        return exact_scan(tx, v, q, k, filter)
     }
-    let mut lineals: List[Lineal] = list.new()
-    let mut plans: List[GenPlan] = list.new()
-    let mut indexed = 0u64
-    let mut clusters = 0u64
-    if list.len(ids) == 1 {
-        let generation = ids[0]
-        if let Some(meta) = store.fetch(tx, v.tables.gens, generation) ?=> |e| Store(e) {
-            if meta.made != now {
-                return exact_scan(tx, v, q, k, filter)
-            }
-            let t = lineage_of(tx, v, meta.lineage) ?=> |e| Store(e)
-            let count = t.clusters
-            let scores = cluster_scores(t, v.dims, prepared)
-            list.push(mut lineals, Lineal(id: meta.lineage, trained: take t, scores: take scores))
-            let fills = fills_of(tx, v, generation, count) ?=> |e| Store(e)
-            for filled in fills {
-                if filled != 0 {
-                    indexed += int.widen(filled)
-                    clusters += 1
-                }
-            }
-            list.push(mut plans, GenPlan(id: generation, at: 0, lineage: 0, fills: take fills))
+    search_loaded(tx, v, prepared, q, k, probes, filter, passing, changed, gens, mut best)
+}
+
+fn search_cached[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    mut cache: IvfCache,
+    q: List[i8],
+    k: u64,
+    probes: Option[u32],
+    filter: Filter,
+) -> Result[List[Hit[K]], Error] {
+    if list.len(q) != v.dims {
+        return Error(Dimensions(list.len(q), v.dims))
+    }
+    let passing = match filter {
+        Every => None,
+        Only(bits) => Some(std.bitset.count(bits)),
+    }
+    if let Some(0) = passing {
+        return Ok(list.new())
+    }
+    let r = match probes {
+        Some(_) => RERANK * k,
+        None => k,
+    }
+    let mut best = no_rows(k, r)
+    let prepared = prepare(v.metric, q)
+    let Some(changed) = read_tail_rows(tx, v, prepared, k, filter, mut best)? else {
+        cache.inner = None
+        return exact_scan(tx, v, q, k, filter)
+    }
+    if k == 0 {
+        return Ok(list.new())
+    }
+    let projection = store.projection_row(tx, v.decl) ?=> |e| Store(e)
+    let hit = match view cache.inner {
+        Some(held) => stamp_matches(held.stamp, v, projection),
+        None => false,
+    }
+    if !hit {
+        let Some(take built) = load_gens(tx, v, made_now(v), projection, true)? else {
+            cache.inner = None
+            return exact_scan(tx, v, q, k, filter)
         }
-    } else if list.len(ids) > 1 {
-        let metas = store.fetch_many(tx, v.tables.gens, ids) ?=> |e| Store(e)
-        let mut active_gens: List[(u64, u32, Option[u32])] = list.new()
-        let mut active_ids: List[u32] = list.new()
-        let mut lineage_ids: List[u32] = list.new()
-        let mut has_untrained = false
-        for gi in 0u64 .. list.len(ids) {
-            let Some(meta) = view metas[gi] else {
-                continue
-            }
-            if meta.made != now {
-                return exact_scan(tx, v, q, k, filter)
-            }
-            list.push(mut active_gens, (gi, ids[gi], meta.lineage))
-            list.push(mut active_ids, ids[gi])
-            if let Some(lid) = meta.lineage {
-                let mut seen = false
-                for held in lineage_ids {
-                    if held == lid {
-                        seen = true
-                        break
-                    }
-                }
-                if !seen {
-                    list.push(mut lineage_ids, lid)
-                }
-            } else {
-                has_untrained = true
-            }
-        }
-        let mut lineage_rows = store.fetch_many(tx, v.tables.lineages, lineage_ids) ?=> |e| Store(e)
-        let fill_rows = store.fetch_many(tx, v.tables.fills, active_ids) ?=> |e| Store(e)
-        for li in 0u64 .. list.len(lineage_ids) {
-            let Some(take found) = replace(mut lineage_rows[li], None) else {
-                return Error(Store(MigrationFault))
-            }
-            let cl = list.len(found) / v.dims
-            if cl == 0 || list.len(found) != cl * v.dims {
-                return Error(Store(MigrationFault))
-            }
-            let t = Trained(id: Some(lineage_ids[li]), clusters: cl, centroids: take found)
-            let scores = cluster_scores(t, v.dims, prepared)
-            list.push(
-                mut lineals,
-                Lineal(id: Some(lineage_ids[li]), trained: take t, scores: take scores),
+        cache.inner = Some(arc.new(take built))
+    }
+    let Some(held) = view cache.inner else {
+        return exact_scan(tx, v, q, k, filter)
+    }
+    search_loaded(tx, v, prepared, q, k, probes, filter, passing, changed, held, mut best)
+}
+
+fn search_with_cache[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    cache: IvfCache,
+    q: List[i8],
+    k: u64,
+    probes: Option[u32],
+    filter: Filter,
+) -> Result[List[Hit[K]], Error] {
+    if list.len(q) != v.dims {
+        return Error(Dimensions(list.len(q), v.dims))
+    }
+    let passing = match filter {
+        Every => None,
+        Only(bits) => Some(std.bitset.count(bits)),
+    }
+    if let Some(0) = passing {
+        return Ok(list.new())
+    }
+    let r = match probes {
+        Some(_) => RERANK * k,
+        None => k,
+    }
+    let mut best = no_rows(k, r)
+    let prepared = prepare(v.metric, q)
+    let Some(changed) = read_tail_rows(tx, v, prepared, k, filter, mut best)? else {
+        return exact_scan(tx, v, q, k, filter)
+    }
+    if k == 0 {
+        return Ok(list.new())
+    }
+    let projection = store.projection_row(tx, v.decl) ?=> |e| Store(e)
+    if let Some(held) = view cache.inner {
+        if stamp_matches(held.stamp, v, projection) {
+            return search_loaded(
+                tx,
+                v,
+                prepared,
+                q,
+                k,
+                probes,
+                filter,
+                passing,
+                changed,
+                held,
+                mut best,
             )
         }
-        if has_untrained {
-            let t = untrained(v.dims)
-            let scores = cluster_scores(t, v.dims, prepared)
-            list.push(mut lineals, Lineal(id: None, trained: take t, scores: take scores))
-        }
-        for ai in 0u64 .. list.len(active_gens) {
-            let (gi, generation, lineage_id) = active_gens[ai]
-            let mut of = 0u64
-            for j in 0u64 .. list.len(lineals) {
-                if lineals[j].id == lineage_id {
-                    of = j
-                    break
-                }
-            }
-            let count = lineals[of].trained.clusters
-            let mut fills: List[u32] = list.new()
-            list.fill(mut fills, count, 0u32)
-            if let Some(raw) = view fill_rows[ai] {
-                if list.len(raw) % 8 != 0 {
-                    return Error(Store(MigrationFault))
-                }
-                for fi in 0u64 .. list.len(raw) / 8 {
-                    let cluster: u32 = list.word_le(raw, fi * 8)
-                    let at: u64 = int.widen(cluster)
-                    if at >= count {
-                        return Error(Store(MigrationFault))
-                    }
-                    let filled: u32 = list.word_le(raw, fi * 8 + 4)
-                    fills[at] = filled
-                    if filled != 0 {
-                        indexed += int.widen(filled)
-                        clusters += 1
-                    }
-                }
-            }
-            list.push(mut plans, GenPlan(id: generation, at: gi, lineage: of, fills: take fills))
-        }
     }
-    // The clusters to read, and whether a 1-bit bound may rule a row out.
+    let Some(gens) = load_gens(tx, v, made_now(v), projection, false)? else {
+        return exact_scan(tx, v, q, k, filter)
+    }
+    search_loaded(tx, v, prepared, q, k, probes, filter, passing, changed, gens, mut best)
+}
+
+fn search_loaded[K, V](
+    tx: store.Tx,
+    v: Ivf[K, V],
+    prepared: Prepared,
+    q: List[i8],
+    k: u64,
+    probes: Option[u32],
+    filter: Filter,
+    passing: Option[u64],
+    changed: List[Bytes],
+    gens: CachedGens,
+    mut best: Best,
+) -> Result[List[Hit[K]], Error] {
+    let lineals = view gens.lineals
+    let plans = view gens.plans
+    let ids = view gens.ids
+    let blooms = view gens.blooms
+    let indexed = gens.indexed
+    let clusters = gens.clusters
+    let mut scores_by_lineal: List[List[i64]] = list.with_capacity(list.len(lineals))
+    for lineal in lineals {
+        list.push(mut scores_by_lineal, cluster_scores(lineal.trained, v.dims, prepared))
+    }
     let mut wide = clusters
     let mut prune = false
     if let Some(asked) = probes {
@@ -862,7 +1476,6 @@ fn search[K, V](
         }
     }
     let pairs = v.padded / 8
-    let slots = section_slots(v.dims)
     let mut rotated_q: List[i32] = list.new()
     let mut residual: List[i32] = list.new()
     let mut luts: Bytes = list.new()
@@ -878,22 +1491,146 @@ fn search[K, V](
         Every => list.len(changed) == 0 && list.len(ids) == 1,
         Only(_) => false,
     }
-    let mut ranking = ranked_pairs(plans, lineals, clusters)
-    // The clusters read so far, best first.
+    let mut ranking = ranked_pairs(plans, scores_by_lineal, clusters)
+    let mut counted = 0u64
+
+    if inline_codes(v.dims) {
+        let mut batch_pairs: List[Pair] = list.new()
+        let mut chunk_keys: List[RunKey] = list.new()
+        while heap.len(ranking.waiting) != 0 && (counted < wide || list.len(best.top) < k) {
+            list.clear(mut batch_pairs)
+            list.clear(mut chunk_keys)
+            let mut batch_blks = 0u64
+            while (
+                list.len(batch_pairs) == 0
+                    || list.len(batch_pairs) + counted < wide && batch_blks < READ_BLOCKS
+            ) {
+                let Some(rank) = heap.pop(mut ranking.waiting) else {
+                    break
+                }
+                let at: u32 = int.truncate(rank)
+                let pair = clone(ranking.pairs[int.widen(at)])
+                let plan = view plans[pair.plan]
+                let filled = plan.fills[pair.cluster]
+                let total_blks = (filled + 31) / 32
+                batch_blks += int.widen(total_blks)
+                let mut first_blk = 0u32
+                while first_blk < total_blks {
+                    list.push(mut chunk_keys, (plan.id, int.narrow(pair.cluster), first_blk))
+                    first_blk += CLUSTER_CHUNK_BLOCKS
+                }
+                list.push(mut batch_pairs, take pair)
+            }
+            // No-op on Resident tables; batches all cold chunks in one demand round on Tiered.
+            store.prefetch_many(tx, v.tables.blocks, chunk_keys) ?=> |e| Store(e)
+            for pair in batch_pairs {
+                let plan = view plans[pair.plan]
+                let lineal = view lineals[plan.lineage]
+                let c_score = scores_by_lineal[plan.lineage][pair.cluster]
+                let filled = plan.fills[pair.cluster]
+                let total_blks = (filled + 31) / 32
+                let mut probe: Option[Probe] = None
+                let mut found = false
+                let mut first_blk = 0u32
+                while first_blk < total_blks {
+                    let n_blks = chunk_blocks(filled, first_blk)
+                    let key: RunKey = (plan.id, int.narrow(pair.cluster), first_blk)
+                    match (store.fetch_current(tx, v.tables.blocks, key) ?=> |e| Store(e)) {
+                        Current(payload) => {
+                            let mut off = 0u64
+                            let raw = std.codec.take_bytes_view(payload, mut off)
+                                ?=> |e| Store(Decode(e))
+                            if off != list.len(payload) {
+                                return Error(Store(Decode(Trailing(off))))
+                            }
+                            scan_inline_chunk(
+                                tx,
+                                v,
+                                prepared,
+                                q,
+                                ids,
+                                blooms,
+                                changed,
+                                plan,
+                                lineal,
+                                c_score,
+                                pair.cluster,
+                                first_blk,
+                                n_blks,
+                                filled,
+                                raw,
+                                filter,
+                                prune,
+                                m,
+                                pairs,
+                                mut rotated_q,
+                                mut residual,
+                                mut luts,
+                                mut prepared_l2,
+                                mut sums,
+                                mut over,
+                                mut probe,
+                                mut best,
+                                mut found,
+                            )?
+                        },
+                        Older => {
+                            let Some(
+                                raw,
+                            ) = (store.fetch(tx, v.tables.blocks, key) ?=> |e| Store(e)) else {
+                                return Error(Store(MigrationFault))
+                            }
+                            scan_inline_chunk(
+                                tx,
+                                v,
+                                prepared,
+                                q,
+                                ids,
+                                blooms,
+                                changed,
+                                plan,
+                                lineal,
+                                c_score,
+                                pair.cluster,
+                                first_blk,
+                                n_blks,
+                                filled,
+                                raw,
+                                filter,
+                                prune,
+                                m,
+                                pairs,
+                                mut rotated_q,
+                                mut residual,
+                                mut luts,
+                                mut prepared_l2,
+                                mut sums,
+                                mut over,
+                                mut probe,
+                                mut best,
+                                mut found,
+                            )?
+                        },
+                        Absent => return Error(Store(MigrationFault)),
+                    }
+                    first_blk += CLUSTER_CHUNK_BLOCKS
+                }
+                if found || all_admit || !prune || option.is_some(bar_of(best)) {
+                    counted += 1
+                }
+            }
+        }
+        return hits_of(v, best.top)
+    }
+
+    // High-dimensional path (`dims > INLINE_CODE_MAX_DIMS`): lazy 4 KiB
+    // `.codes` sections so filtered-out blocks never read unreferenced codes.
+    let slots = section_slots(v.dims)
     let mut ranked: List[Pair] = list.new()
     let mut next = 0u64
-    // A cluster counts toward the budget once it yields an allowed,
-    // unmasked row, or is read against a full list. Past the budget, probe
-    // outward only while fewer than k allowed rows are found.
-    let mut counted = 0u64
-    // Bounded rows wait for this many, so one read serves several clusters and
-    // the best of them raise the bar first. Where a section holds a whole
-    // block, nearly all are read in any order, so picking gains nothing.
-    let mut hold = 4 * r
-    let pick = section_slots(v.dims) != BATCH
+    let mut hold = 4 * best.r
+    let pick = slots != BATCH
     while heap.len(ranking.waiting) != 0 && (counted < wide || list.len(best.top) < k) {
-        // The runs of every cluster the budget is certain to reach, in
-        // one read.
         let from = next
         let mut keys: List[RunKey] = list.new()
         let mut lots: List[Lot] = list.new()
@@ -906,77 +1643,46 @@ fn search[K, V](
             let plan = view plans[ranked[next].plan]
             let cluster = ranked[next].cluster
             let filled = plan.fills[cluster]
-            let mut run_end = 0u32
-            for blk in 0u32 .. (filled + 31) / 32 {
-                if blk == run_end {
-                    list.push(mut keys, (plan.id, int.narrow(cluster), blk))
-                    run_end += run_blocks(filled, blk)
+            let total_blks = (filled + 31) / 32
+            let tombstoned = option.is_some(view plan.tombstones)
+            let mut first_blk = 0u32
+            while first_blk < total_blks {
+                list.push(mut keys, (plan.id, int.narrow(cluster), first_blk))
+                let run_idx = list.len(keys) - 1
+                let n_blks = chunk_blocks(filled, first_blk)
+                for bi in 0u32 .. n_blks {
+                    let blk = first_blk + bi
+                    list.push(
+                        mut lots,
+                        Lot(
+                            at: plan.at,
+                            generation: plan.id,
+                            cluster: int.narrow(cluster),
+                            blk: blk,
+                            count: block_count(filled, blk),
+                            run: run_idx,
+                            from: 0,
+                            to: 0,
+                            tombstoned: tombstoned,
+                        ),
+                    )
                 }
-                list.push(
-                    mut lots,
-                    Lot(
-                        at: plan.at,
-                        generation: plan.id,
-                        cluster: int.narrow(cluster),
-                        blk: blk,
-                        count: block_count(filled, blk),
-                        run: list.len(keys) - 1,
-                        from: 0,
-                        to: 0,
-                    ),
-                )
+                first_blk += CLUSTER_CHUNK_BLOCKS
             }
             next += 1
         }
         let runs = store.fetch_many(tx, v.tables.blocks, keys) ?=> |e| Store(e)
-        // Batch-fetch the rotated centroids for every cluster in this read
-        // that can reach a full bar and need a 1-bit probe.
-        let mut rot_keys: List[(u32, u32)] = list.new()
-        let mut rot_slot: List[Option[u64]] = list.new()
-        if prune {
-            let mut seen_rows = heap.len(best.scores)
-            for i in from .. next {
-                let plan = view plans[ranked[i].plan]
-                let lineal = view lineals[plan.lineage]
-                let cluster = ranked[i].cluster
-                let filled: u64 = int.widen(plan.fills[cluster])
-                let before_last = (filled - 1) / BATCH * BATCH
-                if seen_rows + before_last >= r {
-                    if let Some(lid) = lineal.id {
-                        let key: (u32, u32) = (lid, int.narrow(cluster))
-                        let mut pos = list.len(rot_keys)
-                        for j in 0u64 .. list.len(rot_keys) {
-                            if rot_keys[j] == key {
-                                pos = j
-                                break
-                            }
-                        }
-                        if pos == list.len(rot_keys) {
-                            list.push(mut rot_keys, key)
-                        }
-                        list.push(mut rot_slot, Some(pos))
-                    } else {
-                        list.push(mut rot_slot, None)
-                    }
-                } else {
-                    list.push(mut rot_slot, None)
-                }
-                seen_rows += filled
-            }
-        }
-        let rotated_rows: List[Option[Bytes]] = if list.len(rot_keys) != 0 {
-            store.fetch_many(tx, v.tables.rotated, rot_keys) ?=> |e| Store(e)
-        } else {
-            list.new()
-        }
         let mut sections: List[Section] = list.new()
         let mut kept: List[Kept] = list.new()
         let mut lot = 0u64
         for i in from .. next {
             let plan = view plans[ranked[i].plan]
             let lineal = view lineals[plan.lineage]
+            let c_score = scores_by_lineal[plan.lineage][ranked[i].cluster]
             let cluster = ranked[i].cluster
-            let end = lot + int.widen((plan.fills[cluster] + 31) / 32)
+            let filled = plan.fills[cluster]
+            let end = lot + int.widen((filled + 31) / 32)
+            let cluster_base = plan.cluster_offsets[cluster]
             let mut probe: Option[Probe] = None
             let mut bar = 0.0f64
             let mut found = false
@@ -985,100 +1691,66 @@ fn search[K, V](
                 let full = option.is_some(worst)
                 if let (true, Some(score)) = (prune, worst) {
                     bar = float.from_int(score)
-                    if let None = probe {
-                        if list.len(rotated_q) == 0 {
-                            rotated_q = rotate_once_half(q, v.padded)
-                            list.fill(mut residual, v.padded, 0i32)
-                            list.fill(mut luts, v.padded * 4, 0u8)
-                        }
-                        let c_score = lineal.scores[cluster]
-                        let d2 = match v.metric {
-                            L2 => 0 - c_score,
-                            Dot => {
-                                if let None = prepared_l2 {
-                                    prepared_l2 = Some(prepare(L2, q))
-                                }
-                                let Some(prep_l2) = view prepared_l2 else {
-                                    return Error(Store(MigrationFault))
-                                }
-                                0 -
-                                    score_prepared(
-                                        prep_l2,
-                                        code_at(lineal.trained.centroids, cluster, v.dims),
-                                    )
-                            },
-                        }
-                        let empty_rot: Bytes = list.new()
-                        let p_val = match rot_slot[i - from] {
-                            Some(pos) => match view rotated_rows[pos] {
-                                Some(
-                                    found_rot,
-                                ) if list.len(found_rot)
-                                    == v.padded
-                                        * 4 => probe_of(
-                                    m,
-                                    c_score,
-                                    d2,
-                                    rotated_q,
-                                    found_rot,
-                                    v.padded,
-                                    mut residual,
-                                    mut luts,
-                                ),
-                                _ => return Error(Store(MigrationFault)),
-                            },
-                            None => probe_of(
-                                m,
-                                c_score,
-                                d2,
-                                rotated_q,
-                                empty_rot,
-                                v.padded,
-                                mut residual,
-                                mut luts,
-                            ),
-                        }
-                        probe = Some(p_val)
-                    }
+                    ensure_probe(
+                        v,
+                        q,
+                        lineal,
+                        c_score,
+                        cluster,
+                        m,
+                        mut rotated_q,
+                        mut residual,
+                        mut luts,
+                        mut prepared_l2,
+                        mut probe,
+                    )?
                 }
                 let run = run_at(runs, lots[lot].run)?
+                let blk = lots[lot].blk
                 let count = lots[lot].count
-                let start = if lot != 0 && lots[lot - 1].run == lots[lot].run {
-                    lots[lot - 1].to
-                } else {
-                    0u64
-                }
-                let Some(stop) = block_end(run, start, v.padded, count) else {
-                    return Error(Store(MigrationFault))
-                }
-                let last_of_run = lot + 1 == end || lots[lot + 1].run != lots[lot].run
-                if last_of_run && stop != list.len(run) {
+                let first_blk = (blk / CLUSTER_CHUNK_BLOCKS) * CLUSTER_CHUNK_BLOCKS
+                let n_blks: u64 = int.widen(chunk_blocks(filled, first_blk))
+                let Some(
+                    (start, stop),
+                ) = chunk_block_bounds(run, n_blks, int.widen(blk - first_blk)) else {
                     return Error(Store(MigrationFault))
                 }
                 lots[lot].from = start
                 lots[lot].to = stop
                 let raw = list.slice(run, start, stop)
+                if list.len(raw) < keys_at(v.padded, v.dims, count) {
+                    return Error(Store(MigrationFault))
+                }
                 let mut hits = 4294967295u64 >> int.narrow(BATCH - count)
                 let mut centre = UNBOUNDED
                 if let Some(p) = view probe {
-                    let signs = list.slice(raw, signs_at(count), list.len(raw))
+                    let signs = list.slice(raw, signs_at(count), head_bytes(v.padded, count))
                     scan_block(signs, luts, pairs, mut sums)
                     let floor = 0.0f32 - narrow_up(p.centre - bar)
                     hits = hits & bound_block(raw, count, sums, p, floor, mut over)
                     centre = p.centre
                 }
-                // One round for each section that holds a row left in `hits`.
+                let blk_slot_base = cluster_base + int.widen(blk) * BATCH
                 while hits != 0 {
                     let part = int.widen(int.trailing_zeros(hits)) / slots
                     let mut mine = hits & ((1u64 << int.narrow((part + 1) * slots)) - 1)
                     hits = hits ^ mine
-                    let from = list.len(kept)
+                    let k_from = list.len(kept)
                     let mut high = 0.0 - UNBOUNDED
                     while mine != 0 {
                         let slot: u64 = int.widen(int.trailing_zeros(mine))
                         mine = mine & (mine - 1)
+                        if let Some(tomb) = view plan.tombstones {
+                            if tomb_get(tomb, blk_slot_base + slot) {
+                                continue
+                            }
+                        }
                         if let Only(_) = filter {
-                            if !allowed_bytes(v, filter, slot_key(raw, v.padded, count, slot))? {
+                            if !allowed_bytes(
+                                v,
+                                filter,
+                                slot_key(raw, v.padded, v.dims, count, slot),
+                            )? {
                                 continue
                             }
                         }
@@ -1089,23 +1761,21 @@ fn search[K, V](
                         }
                         list.push(mut kept, Kept(slot: slot, bound: bound))
                     }
-                    let here = list.len(kept) - from
+                    let here = list.len(kept) - k_from
                     if here != 0 {
                         list.push(
                             mut sections,
-                            Section(lot: lot, part: part, from: from, count: here, high: high),
+                            Section(lot: lot, part: part, from: k_from, count: here, high: high),
                         )
                     }
                 }
                 lot += 1
-                // With no list to prune against, score as soon as the kept
-                // rows can fill one. Past that, once enough of them wait.
                 let due = if full {
                     !pick && list.len(kept) >= hold
                 } else if all_admit {
-                    heap.len(best.scores) + list.len(kept) >= r
+                    heap.len(best.scores) + list.len(kept) >= best.r
                 } else {
-                    lot == end || heap.len(best.scores) + list.len(kept) >= r
+                    lot == end || heap.len(best.scores) + list.len(kept) >= best.r
                 }
                 if prune && due {
                     if score_kept(
@@ -1113,6 +1783,7 @@ fn search[K, V](
                         v,
                         prepared,
                         ids,
+                        blooms,
                         changed,
                         runs,
                         lots,
@@ -1130,6 +1801,7 @@ fn search[K, V](
                         v,
                         prepared,
                         ids,
+                        blooms,
                         changed,
                         runs,
                         lots,
@@ -1147,9 +1819,33 @@ fn search[K, V](
             }
         }
         if prune && pick && option.is_some(bar_of(best)) {
-            score_best(tx, v, prepared, ids, changed, runs, lots, kept, take sections, mut best)?
+            score_best(
+                tx,
+                v,
+                prepared,
+                ids,
+                blooms,
+                changed,
+                runs,
+                lots,
+                kept,
+                take sections,
+                mut best,
+            )?
         } else {
-            let _ = score_kept(tx, v, prepared, ids, changed, runs, lots, kept, sections, mut best)?
+            let _ = score_kept(
+                tx,
+                v,
+                prepared,
+                ids,
+                blooms,
+                changed,
+                runs,
+                lots,
+                kept,
+                sections,
+                mut best,
+            )?
         }
     }
     hits_of(v, best.top)

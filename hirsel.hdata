@@ -7,6 +7,7 @@ pkg_v1.Package(
     charge: ChargeV1,
     sources: [
         ("vector.hirsel", "vector"),
+        ("slab.hirsel", "vector"),
         ("embedding.hirsel", "vector"),
         ("distance.hirsel", "vector"),
         ("block.hirsel", "vector"),
@@ -25,6 +26,7 @@ pkg_v1.Package(
             ("tests-charges.hirsel", "tests"),
             ("tests-tail.hirsel", "tests"),
             ("tests-shapes.hirsel", "tests"),
+            ("tests-oracle.hirsel", "tests"),
         ],
         root_limit: Some(67108864),
         grants: [Clock, Random, Tasks],
@@ -49,6 +51,14 @@ pkg_v1.Package(
             (
                 "hirsel.ai/vector@1/tests/ivf_demoted_source",
                 TestRun(root_limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")]))),
+            ),
+            (
+                "hirsel.ai/vector@1/tests/flat_slab_oracle",
+                TestRun(root_limit: Some(268435456), grant_change: Some(ReplaceDirs([Dir(".")]))),
+            ),
+            (
+                "hirsel.ai/vector@1/tests/ivf_packed_cache_oracle",
+                TestRun(root_limit: Some(268435456)),
             ),
         ],
     )),

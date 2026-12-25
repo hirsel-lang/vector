@@ -83,10 +83,10 @@ pub fn install[K, V](
     Ok(Installed)
 }
 
-fn nearer[K](a: (Bytes, Neighbor[K]), b: (Bytes, Neighbor[K])) -> Order {
-    if float.gt(a.1.score, b.1.score) {
+fn nearer(a: (Bytes, f64), b: (Bytes, f64)) -> Order {
+    if float.gt(a.1, b.1) {
         Less
-    } else if float.lt(a.1.score, b.1.score) {
+    } else if float.lt(a.1, b.1) {
         Greater
     } else {
         list.compare_bytes(a.0, b.0)
@@ -108,7 +108,7 @@ pub fn query_visible[K, V](
         return Error(Mismatch)
     }
     let mut seen: std.set.Set[Bytes] = std.set.new()
-    let mut ranked: List[(Bytes, Neighbor[K])] = list.new()
+    let mut ranked: List[(Bytes, f64)] = list.new()
     let mut distinct: List[K] = list.new()
     let mut labels: List[Bytes] = list.new()
     // A cold miss restarts the entire body. Resolve the paths as we
@@ -125,7 +125,10 @@ pub fn query_visible[K, V](
             let mut raw: Bytes = list.new()
             std.codec.encode_key(store.key_codec(table), mut raw, key)
             if std.set.insert(mut seen, clone(raw)) {
-                list.push(mut distinct, clone(key))
+                list.push(
+                    mut distinct,
+                    std.codec.decode_key(store.key_codec(table), raw) ?=> |e| Store(Decode(e)),
+                )
                 list.push(mut labels, take raw)
             }
         }
@@ -192,19 +195,22 @@ pub fn query_visible[K, V](
             if !std.float.is_finite(total) {
                 return Error(NonFinite)
             }
-            list.push(
-                mut ranked,
-                (clone(labels[base + i]), Neighbor(key: clone(key), score: total)),
-            )
+            list.push(mut ranked, (clone(labels[base + i]), total))
         }
     }
     std.list.sort(mut ranked, nearer)
     let mut out: List[Neighbor[K]] = list.new()
-    for take (_, take hit) in take ranked {
+    for (raw, score) in ranked {
         if list.len(out) == k {
             break
         }
-        list.push(mut out, take hit)
+        list.push(
+            mut out,
+            Neighbor(
+                key: std.codec.decode_key(store.key_codec(table), raw) ?=> |e| Store(Decode(e)),
+                score: score,
+            ),
+        )
     }
     Ok(take out)
 }

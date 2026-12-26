@@ -135,14 +135,26 @@ fn unpack_slot(loc: u64) -> u64 {
     loc & 255
 }
 
-fn slab_key(raw: Bytes, ends_at: u64, keys_at: u64, slot: u64) -> View[Bytes] in raw {
-    let from: u32 = if slot == 0 {
-        0u32
-    } else {
-        list.word_le(raw, ends_at + slot * 4 - 4)
+fn slab_key(
+    raw: Bytes,
+    ends_at: u64,
+    keys_at: u64,
+    slot: u64,
+) -> Result[View[Bytes], store.Error] in raw {
+    if keys_at > list.len(raw) || ends_at > keys_at || slot >= (keys_at - ends_at) / 4 {
+        return Error(MigrationFault)
     }
-    let to: u32 = list.word_le(raw, ends_at + slot * 4)
-    list.slice(raw, keys_at + int.widen(from), keys_at + int.widen(to))
+    let at = ends_at + slot * 4
+    let from: u64 = if slot == 0 {
+        0
+    } else {
+        int.widen((list.word_le(raw, at - 4) : u32))
+    }
+    let to: u64 = int.widen((list.word_le(raw, at) : u32))
+    if from > to || to > list.len(raw) - keys_at {
+        return Error(MigrationFault)
+    }
+    Ok(list.slice(raw, keys_at + from, keys_at + to))
 }
 
 // Mutable in-memory representation of a single slab during writes/batches.
@@ -159,7 +171,7 @@ fn empty_slab(dims: u64) -> SlabBuf {
     SlabBuf(dims: dims, used: 0, active_lo: 0, active_hi: 0, vectors: list.new(), keys: list.new())
 }
 
-fn decode_slab(raw: Bytes, dims: u64) -> Result[SlabBuf, store.Error] {
+fn slab_layout(raw: Bytes, dims: u64) -> Result[(u64, u64, u64, u64, u64), store.Error] {
     if list.len(raw) < SLAB_HDR {
         return Error(MigrationFault)
     }
@@ -171,25 +183,34 @@ fn decode_slab(raw: Bytes, dims: u64) -> Result[SlabBuf, store.Error] {
     if int.widen(stored_dims) != dims || used > SLAB_MAX_CAP {
         return Error(MigrationFault)
     }
-    let vec_bytes = used * dims
-    let ends_at = SLAB_HDR + vec_bytes
+    if used < 64 && active_lo >> int.narrow(used) != 0
+        || used <= 64 && active_hi != 0
+        || used > 64 && used < 128 && active_hi >> int.narrow(used - 64) != 0 {
+        return Error(MigrationFault)
+    }
+    let remaining = list.len(raw) - SLAB_HDR
+    if used * 4 > remaining || used != 0 && dims > (remaining - used * 4) / used {
+        return Error(MigrationFault)
+    }
+    let ends_at = SLAB_HDR + used * dims
     let keys_at = ends_at + used * 4
-    if list.len(raw) < keys_at {
+    let held: u32 = if used == 0 {
+        0
+    } else {
+        list.word_le(raw, keys_at - 4)
+    }
+    if int.widen(held) != list.len(raw) - keys_at {
         return Error(MigrationFault)
     }
-    if used != 0 {
-        let held: u32 = list.word_le(raw, keys_at - 4)
-        if keys_at + int.widen(held) != list.len(raw) {
-            return Error(MigrationFault)
-        }
-    } else if list.len(raw) != SLAB_HDR {
-        return Error(MigrationFault)
-    }
-    let mut vectors: Bytes = list.with_capacity(vec_bytes)
-    list.append(mut vectors, list.slice(raw, SLAB_HDR, ends_at))
+    Ok((used, active_lo, active_hi, ends_at, keys_at))
+}
+
+fn decode_slab(raw: Bytes, dims: u64) -> Result[SlabBuf, store.Error] {
+    let (used, active_lo, active_hi, ends_at, keys_at) = slab_layout(raw, dims)?
+    let vectors = clone(list.slice(raw, SLAB_HDR, ends_at))
     let mut keys: List[Bytes] = list.with_capacity(used)
     for slot in 0u64 .. used {
-        list.push(mut keys, clone(slab_key(raw, ends_at, keys_at, slot)))
+        list.push(mut keys, clone(slab_key(raw, ends_at, keys_at, slot)?))
     }
     Ok(SlabBuf(
         dims: dims,
@@ -673,7 +694,7 @@ fn scan_slab_mask[K](
                 if count == k && best[count - 1].score > s {
                     continue
                 }
-                let key = slab_key(raw, ends_at, keys_at, slot)
+                let key = slab_key(raw, ends_at, keys_at, slot) ?=> |e| Store(e)
                 flat_admit(mut best, k, s, key)
             }
         },
@@ -681,7 +702,7 @@ fn scan_slab_mask[K](
             while mask != 0 {
                 let slot = slot_base + int.widen(int.trailing_zeros(mask))
                 mask = mask & (mask - 1)
-                let key = slab_key(raw, ends_at, keys_at, slot)
+                let key = slab_key(raw, ends_at, keys_at, slot) ?=> |e| Store(e)
                 let decoded = std.codec.decode_key(store.key_codec(f.locs), key)
                     ?=> |e| {
                         Store(Decode(e))
@@ -709,22 +730,7 @@ fn scan_slab[K](
     filter: Filter,
     mut best: List[Cand],
 ) -> Result[(), Error] {
-    if list.len(raw) < SLAB_HDR {
-        return Error(Store(MigrationFault))
-    }
-    let stored_dims: u32 = list.word_le(raw, 0)
-    let stored_used: u32 = list.word_le(raw, 4)
-    let active_lo: u64 = list.word_le(raw, 8)
-    let active_hi: u64 = list.word_le(raw, 16)
-    let used: u64 = int.widen(stored_used)
-    if int.widen(stored_dims) != f.dims || used > SLAB_MAX_CAP {
-        return Error(Store(MigrationFault))
-    }
-    let ends_at = SLAB_HDR + used * f.dims
-    let keys_at = ends_at + used * 4
-    if list.len(raw) < keys_at {
-        return Error(Store(MigrationFault))
-    }
+    let (_, active_lo, active_hi, ends_at, keys_at) = slab_layout(raw, f.dims) ?=> |e| Store(e)
     if active_lo != 0 {
         scan_slab_mask(f, prepared, raw, ends_at, keys_at, active_lo, 0, k, filter, mut best)?
     }

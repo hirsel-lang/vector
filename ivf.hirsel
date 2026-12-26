@@ -931,11 +931,10 @@ fn bloom_or(mut dst: Bytes, src: Bytes) {
     }
 }
 
-fn bloom_may_contain(bloom: Bytes, key: Bytes) -> bool {
+fn bloom_may_contain(bloom: Bytes, h: u64) -> bool {
     if list.len(bloom) != BLOOM_BYTES {
         return true
     }
-    let h = bloom_hash(key)
     let b1 = h & (BLOOM_BITS - 1)
     if (bloom[b1 >> 3] & (1u8 << int.narrow(b1 & 7))) == 0 {
         return false
@@ -1455,17 +1454,24 @@ fn filled_lookup(
     generation: u32,
     cluster: u32,
 ) -> Option[u32] {
-    for (g, pairs) in gen_fills {
-        if g == generation {
-            for (c, filled) in pairs {
-                if c == cluster {
-                    return Some(filled)
-                }
-            }
-            return None
-        }
+    let Ok(g) = std.list.binary_search_by(
+        gen_fills,
+        fn(row) -> Order {
+            order.compare(row.0, generation)
+        },
+    ) else {
+        return None
     }
-    None
+    let pairs = view gen_fills[g].1
+    let Ok(c) = std.list.binary_search_by(
+        pairs,
+        fn(pair) -> Order {
+            order.compare(pair.0, cluster)
+        },
+    ) else {
+        return None
+    }
+    Some(pairs[c].1)
 }
 
 // The codes `spots` hold, in order, each chunk (or section for high dims) read once.
@@ -1475,22 +1481,19 @@ fn codes_of[K, V](
     spots: List[Spot],
 ) -> Result[List[List[i8]], store.Error] {
     if inline_codes(v.dims) {
-        let mut gen_ids: List[u32] = list.new()
         let mut chunk_keys: List[RunKey] = list.with_capacity(list.len(spots))
         for spot in spots {
-            let mut seen = false
-            for g in gen_ids {
-                if g == spot.generation {
-                    seen = true
-                    break
-                }
-            }
-            if !seen {
-                list.push(mut gen_ids, spot.generation)
-            }
             let blk = spot.slot / 32
             let first_blk = (blk / CLUSTER_CHUNK_BLOCKS) * CLUSTER_CHUNK_BLOCKS
             list.push(mut chunk_keys, (spot.generation, spot.cluster, first_blk))
+        }
+        list.sort_ordered(mut chunk_keys)
+        std.list.dedup(mut chunk_keys)
+        let mut gen_ids: List[u32] = list.new()
+        for (generation, _, _) in chunk_keys {
+            if list.len(gen_ids) == 0 || gen_ids[list.len(gen_ids) - 1] != generation {
+                list.push(mut gen_ids, generation)
+            }
         }
         let fill_rows = store.fetch_many(tx, v.tables.fills, gen_ids)?
         let mut gen_fills: List[(u32, List[(u32, u32)])] = list.with_capacity(list.len(gen_ids))
@@ -1501,12 +1504,13 @@ fn codes_of[K, V](
             let (take pairs, _) = parse_fills_pairs(raw)?
             list.push(mut gen_fills, (gen_ids[gi], take pairs))
         }
-        list.sort_ordered(mut chunk_keys)
-        std.list.dedup(mut chunk_keys)
         let chunks = store.fetch_many(tx, v.tables.blocks, chunk_keys)?
         let mut out: List[List[i8]] = list.with_capacity(list.len(spots))
         for spot in spots {
             let Some(filled) = filled_lookup(gen_fills, spot.generation, spot.cluster) else {
+                return Error(MigrationFault)
+            }
+            if spot.slot >= filled {
                 return Error(MigrationFault)
             }
             let blk = spot.slot / 32

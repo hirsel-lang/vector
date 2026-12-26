@@ -209,6 +209,7 @@ fn visible_embeddings(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Res
             let Stale = deliver(mut tx, t, 1, 7.0)? else {
                 fail("late write accepted after reopen")
             }
+            check_visible_ranking(tx, t)
             for i in 0u64 .. 6 {
                 let mut q = example_embedding(1.0)
                 match i {
@@ -262,4 +263,92 @@ fn visible_embeddings(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Res
     }
     result.unwrap(store.close(take after))
     Ok(())
+}
+
+fn check_visible_ranking(tx: store.Tx, t: Sources) {
+    let mut keys: List[u64] = list.new()
+    for i in 0u64 .. 257 {
+        let key = 1000 + (i * 197 + 41) % 257
+        list.push(mut keys, key)
+        if i % 3 == 0 {
+            list.push(mut keys, key)
+        }
+    }
+    for distance in [vector.Dot, vector.L2] {
+        let mut q = example_embedding(3.0)
+        q.space.distance = distance
+        let mut oracle: List[(u64, i64)] = list.new()
+        for key in 1000u64 .. 1257 {
+            if key % 7 != 0 && key % 11 != 0 {
+                let x: i64 = int.truncate(key % 13)
+                let score = match distance {
+                    Dot => 3 * x,
+                    L2 => 0 - (3 - x) * (3 - x),
+                }
+                list.push(mut oracle, (key, score))
+            }
+        }
+        std.list.sort(
+            mut oracle,
+            fn(a, b) -> Order {
+                if a.1 == b.1 {
+                    order.compare(a.0, b.0)
+                } else {
+                    order.compare(b.1, a.1)
+                }
+            },
+        )
+        for k in [0u64, 1u64, 3u64, 8u64, 17u64, 127u64, 128u64, 129u64, 512u64] {
+            let calls = cell.new(0u64)
+            let hits = result
+                .unwrap(vector.query_visible(
+                tx,
+                t,
+                keys,
+                q.space,
+                q,
+                k,
+                scoped fn(key: u64, row: Source) -> (u64, Option[vector.Stored]) {
+                    let _ = cell.replace(calls, cell.get(calls) + 1)
+                    if key % 7 == 0 {
+                        return (row.revision, None)
+                    }
+                    let mut e = example_embedding(float.from_int(key % 13))
+                    e.space.distance = distance
+                    let rev = if key % 11 == 0 {
+                        0u64
+                    } else {
+                        row.revision
+                    }
+                    (row.revision, Some(vector.Stored(source_revision: rev, embedding: take e)))
+                },
+            ))
+            if cell.get(calls) != 257 || list.len(hits) != order.min(k, list.len(oracle)) {
+                fail("visible ranking skipped or repeated distinct rows")
+            }
+            for i in 0u64 .. list.len(hits) {
+                if hits[i].key != oracle[i].0
+                    || !float.eq(hits[i].score, float.from_int(oracle[i].1)) {
+                    fail("visible ranking differs from full sort at k=\(k), rank=\(i)")
+                }
+            }
+        }
+    }
+    for k in [0u64, 1u64] {
+        let Error(
+            Mismatch,
+        ) = vector.query_visible(
+            tx,
+            t,
+            [8u64, 9u64],
+            example_space(),
+            example_embedding(1.0),
+            k,
+            scoped fn(_key: u64, row: Source) -> (u64, Option[vector.Stored]) {
+                (row.revision, clone(row.stored))
+            },
+        ) else {
+            fail("a full heap suppressed an incompatible embedding")
+        }
+    }
 }

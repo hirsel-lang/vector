@@ -420,8 +420,12 @@ fn shadowed[K, V](
     from: u64,
     key: Bytes,
 ) -> Result[bool, store.Error] {
+    if from + 1 >= list.len(ids) {
+        return Ok(false)
+    }
+    let h = bloom_hash(key)
     for j in from + 1 .. list.len(ids) {
-        if bloom_may_contain(blooms[j], key) {
+        if bloom_may_contain(blooms[j], h) {
             if store.contains(tx, v.tables.places, (ids[j], clone(key)))? {
                 return Ok(true)
             }
@@ -589,6 +593,9 @@ fn build_tombstones[K, V](
     if !has_older {
         return Ok(())
     }
+    let mut batch: List[(Bytes, u64)] = list.with_capacity(512)
+    let mut lookups: List[(u32, Bytes)] = list.new()
+    let mut ranges: List[(u64, u64)] = list.with_capacity(list.len(plans))
     for j in 1u64 .. m {
         let gen = ids[j]
         let mut cursor = store.range(
@@ -597,36 +604,43 @@ fn build_tombstones[K, V](
             Included((gen, list.new())),
             Excluded((gen + 1, list.new())),
         )?
-        let mut batch: List[Bytes] = list.with_capacity(512)
         loop {
             list.clear(mut batch)
             while list.len(batch) < 512 {
                 let Some(((_, take key), _)) = store.next_in(tx, mut cursor)? else {
                     break
                 }
-                list.push(mut batch, take key)
+                let h = bloom_hash(key)
+                list.push(mut batch, (take key, h))
             }
             if list.len(batch) == 0 {
                 break
             }
+            list.clear(mut lookups)
+            list.clear(mut ranges)
             for p in 0u64 .. list.len(plans) {
-                if plans[p].at >= j {
+                let plan_at = plans[p].at
+                if plan_at >= j {
                     continue
                 }
-                let plan_id = plans[p].id
-                let plan_at = plans[p].at
-                let mut lookups: List[(u32, Bytes)] = list.new()
-                for key in batch {
-                    if bloom_may_contain(blooms[plan_at], key) {
-                        list.push(mut lookups, (plan_id, clone(key)))
+                let first = list.len(lookups)
+                for (key, h) in batch {
+                    if bloom_may_contain(blooms[plan_at], h) {
+                        list.push(mut lookups, (plans[p].id, clone(key)))
                     }
                 }
-                if list.len(lookups) == 0 {
-                    continue
+                if list.len(lookups) > first {
+                    list.push(mut ranges, (p, list.len(lookups)))
                 }
-                let found = store.fetch_many(tx, v.tables.places, lookups)?
+            }
+            if list.len(lookups) == 0 {
+                continue
+            }
+            let found = store.fetch_many(tx, v.tables.places, lookups)?
+            let mut from = 0u64
+            for (p, end) in ranges {
                 if let Some(mut bits) = bits_list[p] {
-                    for item in found {
+                    for item in list.slice(found, from, end) {
                         if let Some(At(_, cluster, slot)) = item {
                             let c_at: u64 = int.widen(cluster)
                             if c_at < list.len(plans[p].cluster_offsets) {
@@ -636,6 +650,7 @@ fn build_tombstones[K, V](
                         }
                     }
                 }
+                from = end
             }
         }
     }

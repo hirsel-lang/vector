@@ -171,24 +171,29 @@ fn block_of(raw: Bytes, padded: u64, dims: u64, count: u64) -> Block {
 // How many blocks lie in the chunk starting at `first_blk` of a cluster with
 // `filled` rows.
 fn chunk_blocks(filled: u32, first_blk: u32) -> u32 {
-    let total_blks = (filled + 31) / 32
-    order.min(total_blks - first_blk, CLUSTER_CHUNK_BLOCKS)
+    let total_blks = filled / 32
+        + if filled % 32 == 0 {
+            0u32
+        } else {
+            1u32
+        }
+    order.min(int.saturating_sub(total_blks, first_blk), CLUSTER_CHUNK_BLOCKS)
 }
 
 // Byte range `[from, to)` of block `idx` within a packed chunk of `n_blocks`
 // blocks, or None if the chunk header is malformed.
 fn chunk_block_bounds(raw: Bytes, n_blocks: u64, idx: u64) -> Option[(u64, u64)] {
-    let header = n_blocks * 4
-    if n_blocks == 0 || idx >= n_blocks || list.len(raw) < header {
+    if idx >= n_blocks || n_blocks > list.len(raw) / 4 {
         return None
     }
+    let header = n_blocks * 4
     let rel_from: u64 = if idx == 0 {
         0
     } else {
         int.widen((list.word_le(raw, (idx - 1) * 4) : u32))
     }
     let rel_to: u64 = int.widen((list.word_le(raw, idx * 4) : u32))
-    if rel_from > rel_to || header + rel_to > list.len(raw) {
+    if rel_from > rel_to || rel_to > list.len(raw) - header {
         return None
     }
     Some((header + rel_from, header + rel_to))

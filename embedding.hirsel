@@ -93,6 +93,40 @@ fn nearer(a: (Bytes, f64), b: (Bytes, f64)) -> Order {
     }
 }
 
+// Keep the weakest winner at the root, including the largest key on a tie.
+fn rank_visible(mut ranked: List[(Bytes, f64)], k: u64, score: f64, key: Bytes) {
+    let count = list.len(ranked)
+    if count < k {
+        list.push(mut ranked, (clone(key), score))
+        let mut i = count
+        while i != 0 {
+            let parent = (i - 1) / 2
+            if nearer(ranked[parent], ranked[i]) != Less {
+                break
+            }
+            list.swap(mut ranked, parent, i)
+            i = parent
+        }
+        return
+    }
+    if float.eq(score, ranked[0].1) && list.compare_bytes(key, ranked[0].0) != Less {
+        return
+    }
+    ranked[0] = (clone(key), score)
+    let mut i = 0u64
+    while i < count / 2 {
+        let mut child = 2 * i + 1
+        if child + 1 < count && nearer(ranked[child], ranked[child + 1]) == Less {
+            child += 1
+        }
+        if nearer(ranked[i], ranked[child]) != Less {
+            break
+        }
+        list.swap(mut ranked, child, i)
+        i = child
+    }
+}
+
 /// Exact ranking over the caller's authorized keys. The reader can narrow
 /// further by returning None. A stale vector has no rank.
 pub fn query_visible[K, V](
@@ -109,31 +143,23 @@ pub fn query_visible[K, V](
     }
     let mut seen: std.set.Set[Bytes] = std.set.new()
     let mut ranked: List[(Bytes, f64)] = list.new()
-    let mut distinct: List[K] = list.new()
-    let mut labels: List[Bytes] = list.new()
-    // A cold miss restarts the entire body. Resolve the paths as we
-    // deduplicate, dropping each group before the next. Doubling the width
-    // bounds the sum of replayed prefixes by a multiple of the input.
-    // A single scoring group already fetches all its keys before scoring.
+    let mut duplicates: List[u64] = list.new()
+    let mut raw: Bytes = list.new()
+    // Resolve cold paths in doubling groups to bound replay of earlier keys.
     let mut gather = list.len(keys) > 128
     let mut start = 0u64
     let mut width = 128u64
     while start < list.len(keys) limit list.len(keys) {
-        let stop = order.min(start + width, list.len(keys))
-        let first = list.len(distinct)
-        for key in list.slice(keys, start, stop) {
-            let mut raw: Bytes = list.new()
-            std.codec.encode_key(store.key_codec(table), mut raw, key)
-            if std.set.insert(mut seen, clone(raw)) {
-                list.push(
-                    mut distinct,
-                    std.codec.decode_key(store.key_codec(table), raw) ?=> |e| Store(Decode(e)),
-                )
-                list.push(mut labels, take raw)
+        let stop = start + order.min(width, list.len(keys) - start)
+        for i in start .. stop {
+            list.clear(mut raw)
+            std.codec.encode_key(store.key_codec(table), mut raw, keys[i])
+            if !std.set.insert(mut seen, clone(raw)) {
+                list.push(mut duplicates, i)
             }
         }
-        if gather && first < list.len(distinct) {
-            match store.fetch_many(tx, table, list.slice(distinct, first, list.len(distinct))) {
+        if gather {
+            match store.prefetch_many(tx, table, list.slice(keys, start, stop)) {
                 Error(Missed) => return Error(Store(Missed)),
                 // Let the ordered pass below decide the first row error.
                 Error(_) => {
@@ -143,14 +169,20 @@ pub fn query_visible[K, V](
             }
         }
         start = stop
-        width *= 2
+        width = int.saturating_mul(width, 2)
     }
-    let n = list.len(distinct)
+    let n = list.len(keys)
+    list.push(mut duplicates, n)
+    let mut next = 0u64
     let mut at = 0u64
     while at < n limit n {
-        let end = order.min(at + 128, n)
-        let group = list.slice(distinct, at, end)
-        let base = at
+        if at == duplicates[next] {
+            at += 1
+            next += 1
+            continue
+        }
+        let end = at + order.min(128, duplicates[next] - at)
+        let group = list.slice(keys, at, end)
         at = end
         let batch = store.fetch_many(tx, table, group)
         if let Error(Missed) = batch {
@@ -195,15 +227,16 @@ pub fn query_visible[K, V](
             if !std.float.is_finite(total) {
                 return Error(NonFinite)
             }
-            list.push(mut ranked, (clone(labels[base + i]), total))
+            if k != 0 && (list.len(ranked) < k || !float.lt(total, ranked[0].1)) {
+                list.clear(mut raw)
+                std.codec.encode_key(store.key_codec(table), mut raw, key)
+                rank_visible(mut ranked, k, total, raw)
+            }
         }
     }
     std.list.sort(mut ranked, nearer)
-    let mut out: List[Neighbor[K]] = list.new()
+    let mut out: List[Neighbor[K]] = list.with_capacity(list.len(ranked))
     for (raw, score) in ranked {
-        if list.len(out) == k {
-            break
-        }
         list.push(
             mut out,
             Neighbor(

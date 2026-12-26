@@ -374,3 +374,81 @@ pub fn check_bounds(metric: Metric, dims: u64) {
         }
     }
 }
+
+@test
+fn packed_offset_bounds() {
+    let max = 18446744073709551615u64
+    let mut slab = empty_slab(1)
+    for k in [b"a", b"bc", b"d"] {
+        let _ = option.unwrap(slab_insert(mut slab, 3, clone(k), [1i8]))
+    }
+    let raw = encode_slab(slab)
+    let ends = SLAB_HDR + 3
+    let keys = ends + 12
+    let valid = result.unwrap(decode_slab(raw, 1))
+    if valid.keys != slab.keys {
+        fail("slab key boundaries changed")
+    }
+    for n in 0u64 .. list.len(raw) {
+        let Error(MigrationFault) = decode_slab(list.slice(raw, 0, n), 1) else {
+            fail("truncated slab accepted")
+        }
+    }
+    for bad in [5u32, 0x80000000u32, 0xffffffffu32] {
+        for slot in 0u64 .. 3 {
+            let mut mutated = clone(raw)
+            list.set_word_le(mut mutated, ends + 4 * slot, bad)
+            let Error(MigrationFault) = decode_slab(mutated, 1) else {
+                fail("oversized slab key end accepted")
+            }
+        }
+    }
+    for (a, b, slot) in [(max, keys, 0u64), (ends, max, 1u64), (ends, keys, max)] {
+        let Error(MigrationFault) = slab_key(raw, a, b, slot) else {
+            fail("overflowing slab offset accepted")
+        }
+    }
+    for at in [8u64, 16u64] {
+        let mut mutated = clone(raw)
+        list.set_word_le(mut mutated, at, max)
+        let Error(MigrationFault) = decode_slab(mutated, 1) else {
+            fail("active slot past the vector payload accepted")
+        }
+    }
+    let mut wide = clone(raw)
+    list.set_word_le(mut wide, 0, 0xffffffffu32)
+    let Error(MigrationFault) = decode_slab(wide, 4294967295) else {
+        fail("truncated vector payload accepted")
+    }
+    let chunk = list.slice(raw, ends, list.len(raw))
+    for (n, i) in [(0u64, 0u64), (3u64, 3u64), (3u64, max), (max, 0u64), (1u64 << 62, 0u64)] {
+        if chunk_block_bounds(chunk, n, i) != None {
+            fail("invalid block count or index accepted")
+        }
+    }
+    for a in [0u32, 1u32, 3u32, 4u32, 5u32, 0xffffffffu32] {
+        for b in [0u32, 1u32, 3u32, 4u32, 5u32, 0xffffffffu32] {
+            let mut mutated = clone(raw)
+            list.set_word_le(mut mutated, ends, a)
+            list.set_word_le(mut mutated, ends + 4, b)
+            let data = list.slice(mutated, ends, list.len(mutated))
+            let bounds = chunk_block_bounds(data, 3, 1)
+            if a <= b && b <= 4 {
+                if bounds != Some((12 + int.widen(a), 12 + int.widen(b))) {
+                    fail("valid chunk range changed")
+                }
+                let loaded = result.unwrap(decode_slab(mutated, 1))
+                if loaded.keys[1] != list.slice(b"abcd", int.widen(a), int.widen(b)) {
+                    fail("slab range selected other bytes")
+                }
+            } else {
+                let Error(MigrationFault) = decode_slab(mutated, 1) else {
+                    fail("nonmonotone or oversized slab range accepted")
+                }
+                if bounds != None {
+                    fail("nonmonotone or oversized block range accepted")
+                }
+            }
+        }
+    }
+}

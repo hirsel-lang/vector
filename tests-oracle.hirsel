@@ -839,9 +839,11 @@ fn run_ivf_oracle_regime(
 
     // Stage 4: Delete-only generation (Gen 3 has ONLY Masked entries, zero GenMeta row!).
     let mut del_only: List[Step] = list.new()
-    for k in 42u64 .. 62 {
-        let _ = map.remove(mut model, k)
-        list.push(mut del_only, Delete(k))
+    for i in 0u64 .. 20 {
+        for k in [i, 42 + i, 180 + i] {
+            let _ = map.remove(mut model, k)
+            list.push(mut del_only, Delete(k))
+        }
     }
     write_rows(mut db, points, far, take del_only)
     let _ = settle(mut db, far)

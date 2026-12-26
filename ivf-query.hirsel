@@ -12,67 +12,133 @@ fn ranks_before(score: i64, key: Bytes, c: Cand) -> bool {
     score > c.score || score == c.score && list.compare_bytes(key, c.key) == Less
 }
 
-// The rows a query holds: the `k` best with their keys, best first, and the
-// scores of the `r` best, whose lowest a 1-bit bound has to reach.
+// The rows a query holds: the `k` best with their keys and, when `r` is more
+// than `k`, the scores of the `r` best, whose lowest a 1-bit bound has to
+// reach. Once full, each is a heap whose root is the first to leave.
 type Best {
     k: u64,
     r: u64,
     top: List[Cand],
-    scores: Heap[i64]
+    scores: List[i64]
 }
 
 fn no_rows(k: u64, r: u64) -> Best {
-    Best(k: k, r: r, top: list.new(), scores: heap.new())
+    Best(k: k, r: r, top: list.new(), scores: list.new())
+}
+
+// How many of the `r` best scores are held.
+fn held_scores(best: Best) -> u64 {
+    if best.r == best.k {
+        list.len(best.top)
+    } else {
+        list.len(best.scores)
+    }
 }
 
 // The `r`-th best score, once that many rows are held.
 fn bar_of(best: Best) -> Option[i64] {
-    if heap.len(best.scores) < best.r {
+    if best.r == 0 || held_scores(best) < best.r {
         return None
     }
-    match heap.peek(best.scores) {
-        Some(lowest) => Some(lowest),
-        None => None,
+    if best.r == best.k {
+        return Some(best.top[0].score)
     }
+    Some(best.scores[0])
 }
 
 // Whether a row of `score` and `key` belongs among the `k` best.
 fn enters(best: Best, score: i64, key: Bytes) -> bool {
-    let count = list.len(best.top)
-    count < best.k || ranks_before(score, key, best.top[count - 1])
+    list.len(best.top) < best.k || ranks_before(score, key, best.top[0])
+}
+
+fn sink_score(mut scores: List[i64], from: u64) {
+    let count = list.len(scores)
+    let held = scores[from]
+    let mut at = from
+    loop {
+        let mut child = at * 2 + 1
+        if child >= count {
+            break
+        }
+        let mut low = scores[child]
+        if child + 1 < count && scores[child + 1] < low {
+            child += 1
+            low = scores[child]
+        }
+        if held <= low {
+            break
+        }
+        scores[at] = low
+        at = child
+    }
+    scores[at] = held
+}
+
+fn sink_cand(mut top: List[Cand], from: u64) {
+    let count = list.len(top)
+    let mut at = from
+    loop {
+        let mut child = at * 2 + 1
+        if child >= count {
+            return
+        }
+        if child + 1 < count && ranks_before(top[child].score, top[child].key, top[child + 1]) {
+            child += 1
+        }
+        if !ranks_before(top[at].score, top[at].key, top[child]) {
+            return
+        }
+        list.swap(mut top, at, child)
+        at = child
+    }
 }
 
 fn admit(mut best: Best, score: i64, key: Bytes) {
-    match bar_of(best) {
-        None => heap.push(mut best.scores, score),
-        Some(bar) => {
-            if score > bar {
-                let _ = heap.pop(mut best.scores)
-                heap.push(mut best.scores, score)
+    if best.r != best.k {
+        let held = list.len(best.scores)
+        if held < best.r {
+            list.push(mut best.scores, score)
+            if held + 1 == best.r {
+                for i in 0u64 .. best.r / 2 {
+                    sink_score(mut best.scores, best.r / 2 - 1 - i)
+                }
             }
-        },
-    }
-    if !enters(best, score, key) {
-        return
-    }
-    let mut lo = 0u64
-    let mut hi = list.len(best.top)
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        if ranks_before(score, key, best.top[mid]) {
-            hi = mid
-        } else {
-            lo = mid + 1
+        } else if score > best.scores[0] {
+            best.scores[0] = score
+            sink_score(mut best.scores, 0)
         }
     }
-    std.list.insert(mut best.top, lo, Cand(key: clone(key), score: score))
-    if list.len(best.top) > best.k {
-        list.truncate(mut best.top, best.k)
+    let held = list.len(best.top)
+    if held < best.k {
+        list.push(mut best.top, Cand(key: clone(key), score: score))
+        if held + 1 == best.k {
+            for i in 0u64 .. best.k / 2 {
+                sink_cand(mut best.top, best.k / 2 - 1 - i)
+            }
+        }
+    } else if ranks_before(score, key, best.top[0]) {
+        best.top[0].score = score
+        list.clear(mut best.top[0].key)
+        list.append(mut best.top[0].key, key)
+        sink_cand(mut best.top, 0)
     }
 }
 
-fn hits_of[K, V](v: Ivf[K, V], top: List[Cand]) -> Result[List[Hit[K]], Error] {
-    let mut out: List[Hit[K]] = list.new()
+fn hits_of[K, V](v: Ivf[K, V], mut top: List[Cand]) -> Result[List[Hit[K]], Error] {
+    list.sort_stable(
+        mut top,
+        fn(a, b) -> Order {
+            if a.score != b.score {
+                return if a.score > b.score {
+                    Less
+                } else {
+                    Greater
+                }
+            }
+            list.compare_bytes(a.key, b.key)
+        },
+    )
+    let mut out: List[Hit[K]] = list.with_capacity(list.len(top))
     for c in top {
         let key = std.codec.decode_key(store.key_codec(v.source), c.key) ?=> |e| Store(Decode(e))
         list.push(mut out, Hit(key: take key, score: c.score))
@@ -574,7 +640,7 @@ fn build_tombstones[K, V](
     if m <= 1 {
         return Ok(())
     }
-    let mut has_older = false
+    let mut older: List[u64] = list.with_capacity(list.len(plans))
     let mut bits_list: List[Option[Bytes]] = list.with_capacity(list.len(plans))
     for p in 0u64 .. list.len(plans) {
         if plans[p].at + 1 < m {
@@ -583,18 +649,18 @@ fn build_tombstones[K, V](
                 total += int.widen(f)
             }
             if total != 0 {
-                has_older = true
+                list.push(mut older, p)
             }
             list.push(mut bits_list, Some(tomb_new(total)))
         } else {
             list.push(mut bits_list, None)
         }
     }
-    if !has_older {
+    if list.len(older) == 0 {
         return Ok(())
     }
     let mut batch: List[(Bytes, u64)] = list.with_capacity(512)
-    let mut lookups: List[(u32, Bytes)] = list.new()
+    let mut lookups: List[(u32, Bytes)] = list.with_capacity(512)
     let mut ranges: List[(u64, u64)] = list.with_capacity(list.len(plans))
     for j in 1u64 .. m {
         let gen = ids[j]
@@ -618,15 +684,23 @@ fn build_tombstones[K, V](
             }
             list.clear(mut lookups)
             list.clear(mut ranges)
-            for p in 0u64 .. list.len(plans) {
+            for o in 0u64 .. list.len(older) {
+                let p = older[o]
                 let plan_at = plans[p].at
                 if plan_at >= j {
-                    continue
+                    break
                 }
+                let id = plans[p].id
+                let last = o + 1 == list.len(older) || plans[older[o + 1]].at >= j
                 let first = list.len(lookups)
-                for (key, h) in batch {
-                    if bloom_may_contain(blooms[plan_at], h) {
-                        list.push(mut lookups, (plans[p].id, clone(key)))
+                for i in 0u64 .. list.len(batch) {
+                    if bloom_may_contain(blooms[plan_at], batch[i].1) {
+                        let key = if last {
+                            replace(mut batch[i].0, list.new())
+                        } else {
+                            clone(batch[i].0)
+                        }
+                        list.push(mut lookups, (id, take key))
                     }
                 }
                 if list.len(lookups) > first {
@@ -671,7 +745,7 @@ fn load_gens[K, V](
     projection: store.Projection,
     with_tombstones: bool,
 ) -> Result[Option[CachedGens], Error] {
-    let stamp = cache_stamp(v, clone(now), clone(projection))
+    let stamp = cache_stamp(v, now, projection)
     let expected = Some(clone(now))
     let mut ids: List[u32] = list.with_capacity(list.len(projection.generations))
     for held in projection.generations {
@@ -722,13 +796,16 @@ fn load_gens[K, V](
         let metas = store.fetch_many(tx, v.tables.gens, ids) ?=> |e| Store(e)
         let fill_rows = store.fetch_many(tx, v.tables.fills, ids) ?=> |e| Store(e)
         let mut active_gens: List[(u64, u32, Option[u32])] = list.new()
+        let mut filled_pairs: List[List[(u32, u32)]] = list.with_capacity(list.len(ids))
         let mut lineage_ids: List[u32] = list.new()
         let mut has_untrained = false
         for gi in 0u64 .. list.len(ids) {
             if let Some(raw) = view fill_rows[gi] {
-                let (_, take bloom) = parse_fills_pairs(raw) ?=> |e| Store(e)
+                let (take found, take bloom) = parse_fills_pairs(raw) ?=> |e| Store(e)
+                list.push(mut filled_pairs, take found)
                 list.push(mut blooms, take bloom)
             } else {
+                list.push(mut filled_pairs, list.new())
                 list.push(mut blooms, list.new())
             }
             let Some(meta) = view metas[gi] else {
@@ -777,14 +854,17 @@ fn load_gens[K, V](
             let count = lineals[of].trained.clusters
             let mut fills: List[u32] = list.new()
             list.fill(mut fills, count, 0u32)
-            if let Some(raw) = view fill_rows[gi] {
-                let (take parsed, _) = parse_fills(raw, count) ?=> |e| Store(e)
-                fills = take parsed
-                for filled in fills {
-                    if filled != 0 {
-                        indexed += int.widen(filled)
-                        clusters += 1
-                    }
+            for (cluster, filled) in filled_pairs[gi] {
+                let c_at: u64 = int.widen(cluster)
+                if c_at >= count {
+                    return Error(Store(MigrationFault))
+                }
+                fills[c_at] = filled
+            }
+            for filled in fills {
+                if filled != 0 {
+                    indexed += int.widen(filled)
+                    clusters += 1
                 }
             }
             let (take offsets, _) = cluster_offsets_of(fills)
@@ -1635,7 +1715,7 @@ fn search_loaded[K, V](
                 }
             }
         }
-        return hits_of(v, best.top)
+        return hits_of(v, mut best.top)
     }
 
     // High-dimensional path (`dims > INLINE_CODE_MAX_DIMS`): lazy 4 KiB
@@ -1788,9 +1868,9 @@ fn search_loaded[K, V](
                 let due = if full {
                     !pick && list.len(kept) >= hold
                 } else if all_admit {
-                    heap.len(best.scores) + list.len(kept) >= best.r
+                    held_scores(best) + list.len(kept) >= best.r
                 } else {
-                    lot == end || heap.len(best.scores) + list.len(kept) >= best.r
+                    lot == end || held_scores(best) + list.len(kept) >= best.r
                 }
                 if prune && due {
                     if score_kept(
@@ -1863,5 +1943,5 @@ fn search_loaded[K, V](
             )?
         }
     }
-    hits_of(v, best.top)
+    hits_of(v, mut best.top)
 }

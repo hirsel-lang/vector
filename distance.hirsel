@@ -22,29 +22,40 @@ fn prepare(metric: Metric, codes: List[i8]) -> Prepared {
     let mut offset = 0i64
     match metric {
         L2 => {
-            for i in 0u64 .. whole {
-                let b: u8 = int.truncate(codes[i])
-                list.push(mut lifted, b ^ 128)
+            let flip: Simd[u8, 16] = simd.splat(128u8)
+            list.fill(mut lifted, whole, 0u8)
+            let mut at = 0u64
+            while at < whole {
+                let raw: Simd[i8, 16] = list.lanes(codes, at)
+                list.set_lanes(mut lifted, at, (simd.cast(raw) : Simd[u8, 16]) ^ flip)
+                at += 16
             }
         },
         Dot => {
-            for i in 0u64 .. whole {
-                let size = if i < wide {
-                    32u64
-                } else {
-                    16
-                }
-                let within = i % size
-                let from = if within < size / 2 {
-                    2 * within
-                } else {
-                    2 * within + 1 - size
-                }
-                let x: i64 = int.widen(codes[i - within + from])
-                list.push(mut split, int.truncate(x))
-                list.push(mut split, int.truncate(x >> 8))
-                offset += x * 128
+            list.fill(mut split, 2 * whole, 0u8)
+            let mut at = 0u64
+            while at < wide {
+                let raw: Simd[i8, 32] = list.lanes(codes, at)
+                let pairs: Simd[i16, 16] = simd.cast(raw)
+                let even = (pairs << 8) >> 8
+                let odd = pairs >> 8
+                list.set_lanes(mut split, 2 * at, (simd.cast(even) : Simd[u8, 32]))
+                list.set_lanes(mut split, 2 * at + 32, (simd.cast(odd) : Simd[u8, 32]))
+                at += 32
             }
+            if at < whole {
+                let raw: Simd[i8, 16] = list.lanes(codes, at)
+                let pairs: Simd[i16, 8] = simd.cast(raw)
+                let even = (pairs << 8) >> 8
+                let odd = pairs >> 8
+                list.set_lanes(mut split, 2 * at, (simd.cast(even) : Simd[u8, 16]))
+                list.set_lanes(mut split, 2 * at + 16, (simd.cast(odd) : Simd[u8, 16]))
+            }
+            for i in 0u64 .. whole {
+                let x: i64 = int.widen(codes[i])
+                offset += x
+            }
+            offset *= 128
         },
     }
     Prepared(

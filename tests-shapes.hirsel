@@ -210,13 +210,131 @@ fn refuses_layout(clock: Clock, random: Random, layout: u32) waits {
     ))
     match new_layout(mut db, Open) {
         Error(Store(Missing("far.blocks"))) => (),
-        _ => fail("old layout: Open did not name the missing table"),
+        Ok(..)
+            | Error(
+                vector.Store(
+                    store.Held
+                        | store.NotFound
+                        | store.Corrupt(..)
+                        | store.Unsupported(..)
+                        | store.Io(..)
+                        | store.Poisoned(..)
+                        | store.JournalStopped(..)
+                        | store.Full(..)
+                        | store.Limit(..)
+                        | store.Schema(..)
+                        | store.Stale(..)
+                        | store.Decode(..)
+                        | store.Exists(..)
+                        | store.Missing(..)
+                        | store.Changed(..)
+                        | store.Conflict(..)
+                        | store.Undeclared(..)
+                        | store.NoLevel(..)
+                        | store.Behind(..)
+                        | store.Gone(..)
+                        | store.Unseen(..)
+                        | store.Diverged(..)
+                        | store.Foreign
+                        | store.MigrationFault
+                        | store.BelowFloor
+                        | store.ExportDirectory
+                        | store.Fenced(..)
+                        | store.Lost
+                        | store.Superseded(..)
+                        | store.Undecided
+                        | store.Declared(..)
+                        | store.NotCurrent(..)
+                        | store.Endpoint(..)
+                        | store.HistoryMissing(..)
+                        | store.Reclaimed(..)
+                        | store.Retired
+                        | store.PlaceRemoved
+                        | store.Remote(..)
+                        | store.Missed
+                        | store.Tiered(..)
+                        | store.NotReady(..)
+                        | store.Drift(..)
+                        | store.LimitsDiffer(..)
+                        | store.Attached(..)
+                        | store.Stream(..)
+                        | store.Latched(..)
+                        | store.UnsupportedDescribeVersion(..)
+                        | store.PlanMismatch(..)
+                        | store.ValidationFailed(..)
+                        | store.NewStore(..)
+                        | store.WindowsBacked(..)
+                        | store.WindowOpen(..)
+                        | store.IndexRevision(..),
+                )
+                    | vector.Dimensions(..)
+                    | Shape(..),
+            ) => fail("old layout: Open did not name the missing table"),
     }
     match new_layout(mut db, Migrate) {
         Error(Store(Schema(_))) if layout == 3 => (),
         Error(Store(Undeclared("far.planes"))) if layout == 5 => (),
         Error(Store(Undeclared("far.runs"))) if layout == 6 => (),
-        _ => fail("old layout: Migrate did not refuse it"),
+        Ok(..)
+            | Error(
+                vector.Store(
+                    store.Held
+                        | store.NotFound
+                        | store.Corrupt(..)
+                        | store.Unsupported(..)
+                        | store.Io(..)
+                        | store.Poisoned(..)
+                        | store.JournalStopped(..)
+                        | store.Full(..)
+                        | store.Limit(..)
+                        | store.Schema(..)
+                        | store.Stale(..)
+                        | store.Decode(..)
+                        | store.Exists(..)
+                        | store.Missing(..)
+                        | store.Changed(..)
+                        | store.Conflict(..)
+                        | store.Undeclared(..)
+                        | store.NoLevel(..)
+                        | store.Behind(..)
+                        | store.Gone(..)
+                        | store.Unseen(..)
+                        | store.Diverged(..)
+                        | store.Foreign
+                        | store.MigrationFault
+                        | store.BelowFloor
+                        | store.ExportDirectory
+                        | store.Fenced(..)
+                        | store.Lost
+                        | store.Superseded(..)
+                        | store.Undecided
+                        | store.Declared(..)
+                        | store.NotCurrent(..)
+                        | store.Endpoint(..)
+                        | store.HistoryMissing(..)
+                        | store.Reclaimed(..)
+                        | store.Retired
+                        | store.PlaceRemoved
+                        | store.Remote(..)
+                        | store.Missed
+                        | store.Tiered(..)
+                        | store.NotReady(..)
+                        | store.Drift(..)
+                        | store.LimitsDiffer(..)
+                        | store.Attached(..)
+                        | store.Stream(..)
+                        | store.Latched(..)
+                        | store.UnsupportedDescribeVersion(..)
+                        | store.PlanMismatch(..)
+                        | store.ValidationFailed(..)
+                        | store.NewStore(..)
+                        | store.WindowsBacked(..)
+                        | store.WindowOpen(..)
+                        | store.IndexRevision(..),
+                )
+                    | vector.Dimensions(..)
+                    | Shape(..),
+            ) => fail("old layout: Migrate did not refuse it"),
     }
     let mut again = result.unwrap(store.declare(db, Open))
     let (points, _, _) = result.unwrap(old_layout(mut again, layout))

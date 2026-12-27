@@ -72,7 +72,9 @@ fn charged(
     ))
     match take looked {
         Seen(take seen) => clone(seen.value),
-        _ => fail("vector charges: the look did not run"),
+        store.Failed(..)
+            | store.Refused(..)
+            | store.Stopped(..) => fail("vector charges: the look did not run"),
     }
 }
 
@@ -81,7 +83,128 @@ fn same_found(a: Found, b: Found) -> bool {
         (Ok(x), Ok(y)) => same_hits(x, y),
         (Error(Store(NotReady(x))), Error(Store(NotReady(y)))) => x == y,
         (Error(Dimensions(w, x)), Error(Dimensions(y, z))) => w == y && x == z,
-        _ => false,
+        (
+            Ok(..)
+                | Error(
+                    vector.Store(
+                        store.Held
+                            | store.NotFound
+                            | store.Corrupt(..)
+                            | store.Unsupported(..)
+                            | store.Io(..)
+                            | store.Poisoned(..)
+                            | store.JournalStopped(..)
+                            | store.Full(..)
+                            | store.Limit(..)
+                            | store.Schema(..)
+                            | store.Stale(..)
+                            | store.Decode(..)
+                            | store.Exists(..)
+                            | store.Missing(..)
+                            | store.Changed(..)
+                            | store.Conflict(..)
+                            | store.Undeclared(..)
+                            | store.NoLevel(..)
+                            | store.Behind(..)
+                            | store.Gone(..)
+                            | store.Unseen(..)
+                            | store.Diverged(..)
+                            | store.Foreign
+                            | store.MigrationFault
+                            | store.BelowFloor
+                            | store.ExportDirectory
+                            | store.Fenced(..)
+                            | store.Lost
+                            | store.Superseded(..)
+                            | store.Undecided
+                            | store.Declared(..)
+                            | store.NotCurrent(..)
+                            | store.Endpoint(..)
+                            | store.HistoryMissing(..)
+                            | store.Reclaimed(..)
+                            | store.Retired
+                            | store.PlaceRemoved
+                            | store.Remote(..)
+                            | store.Missed
+                            | store.Tiered(..)
+                            | store.NotReady(..)
+                            | store.Drift(..)
+                            | store.LimitsDiffer(..)
+                            | store.Attached(..)
+                            | store.Stream(..)
+                            | store.Latched(..)
+                            | store.UnsupportedDescribeVersion(..)
+                            | store.PlanMismatch(..)
+                            | store.ValidationFailed(..)
+                            | store.NewStore(..)
+                            | store.WindowsBacked(..)
+                            | store.WindowOpen(..)
+                            | store.IndexRevision(..),
+                    )
+                        | vector.Dimensions(..)
+                        | Shape(..),
+                ),
+            Ok(..)
+                | Error(
+                    vector.Store(
+                        store.Held
+                            | store.NotFound
+                            | store.Corrupt(..)
+                            | store.Unsupported(..)
+                            | store.Io(..)
+                            | store.Poisoned(..)
+                            | store.JournalStopped(..)
+                            | store.Full(..)
+                            | store.Limit(..)
+                            | store.Schema(..)
+                            | store.Stale(..)
+                            | store.Decode(..)
+                            | store.Exists(..)
+                            | store.Missing(..)
+                            | store.Changed(..)
+                            | store.Conflict(..)
+                            | store.Undeclared(..)
+                            | store.NoLevel(..)
+                            | store.Behind(..)
+                            | store.Gone(..)
+                            | store.Unseen(..)
+                            | store.Diverged(..)
+                            | store.Foreign
+                            | store.MigrationFault
+                            | store.BelowFloor
+                            | store.ExportDirectory
+                            | store.Fenced(..)
+                            | store.Lost
+                            | store.Superseded(..)
+                            | store.Undecided
+                            | store.Declared(..)
+                            | store.NotCurrent(..)
+                            | store.Endpoint(..)
+                            | store.HistoryMissing(..)
+                            | store.Reclaimed(..)
+                            | store.Retired
+                            | store.PlaceRemoved
+                            | store.Remote(..)
+                            | store.Missed
+                            | store.Tiered(..)
+                            | store.NotReady(..)
+                            | store.Drift(..)
+                            | store.LimitsDiffer(..)
+                            | store.Attached(..)
+                            | store.Stream(..)
+                            | store.Latched(..)
+                            | store.UnsupportedDescribeVersion(..)
+                            | store.PlanMismatch(..)
+                            | store.ValidationFailed(..)
+                            | store.NewStore(..)
+                            | store.WindowsBacked(..)
+                            | store.WindowOpen(..)
+                            | store.IndexRevision(..),
+                    )
+                        | vector.Dimensions(..)
+                        | Shape(..),
+                )
+        ) => false,
     }
 }
 
@@ -122,7 +245,7 @@ fn no_more_steps(
 fn hit_count(take found: Found) -> u64 {
     match take found {
         Ok(hits) => list.len(hits),
-        _ => fail("vector charges: a ready index refused the query"),
+        Error(..) => fail("vector charges: a ready index refused the query"),
     }
 }
 

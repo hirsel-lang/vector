@@ -776,14 +776,16 @@ pub fn query_flat[K](
     match take visited {
         Ok(Ok(())) => {},
         Ok(Error(take problem)) => return Error(take problem),
-        Error(Tiered(Scan)) => {
+        Error(take problem) => {
+            let Tiered(Scan) = view problem else {
+                return Error(Store(take problem))
+            }
             list.clear(mut best)
             let mut cursor = store.range(tx, f.slabs, Unbounded, Unbounded) ?=> |e| Store(e)
             while let Some((_, raw)) = (store.next_in(tx, mut cursor) ?=> |e| Store(e)) {
                 scan_slab(f, prepared, raw, k, filter, mut best)?
             }
         },
-        Error(take problem) => return Error(Store(take problem)),
     }
     let mut out: List[Hit[K]] = list.with_capacity(list.len(best))
     for c in best {

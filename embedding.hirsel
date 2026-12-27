@@ -162,7 +162,60 @@ pub fn query_visible[K, V](
             match store.prefetch_many(tx, table, list.slice(keys, start, stop)) {
                 Error(Missed) => return Error(Store(Missed)),
                 // Let the ordered pass below decide the first row error.
-                Error(_) => {
+                Error(
+                    store.Held
+                        | store.NotFound
+                        | store.Corrupt(..)
+                        | store.Unsupported(..)
+                        | store.Io(..)
+                        | store.Poisoned(..)
+                        | store.JournalStopped(..)
+                        | store.Full(..)
+                        | store.Limit(..)
+                        | store.Schema(..)
+                        | store.Stale(..)
+                        | store.Decode(..)
+                        | store.Exists(..)
+                        | store.Missing(..)
+                        | store.Changed(..)
+                        | store.Conflict(..)
+                        | store.Undeclared(..)
+                        | store.NoLevel(..)
+                        | store.Behind(..)
+                        | store.Gone(..)
+                        | store.Unseen(..)
+                        | store.Diverged(..)
+                        | store.Foreign
+                        | store.MigrationFault
+                        | store.BelowFloor
+                        | store.ExportDirectory
+                        | store.Fenced(..)
+                        | store.Lost
+                        | store.Superseded(..)
+                        | store.Undecided
+                        | store.Declared(..)
+                        | store.NotCurrent(..)
+                        | store.Endpoint(..)
+                        | store.HistoryMissing(..)
+                        | store.Reclaimed(..)
+                        | store.Retired
+                        | store.PlaceRemoved
+                        | store.Remote(..)
+                        | store.Tiered(..)
+                        | store.NotReady(..)
+                        | store.Drift(..)
+                        | store.LimitsDiffer(..)
+                        | store.Attached(..)
+                        | store.Stream(..)
+                        | store.Latched(..)
+                        | store.UnsupportedDescribeVersion(..)
+                        | store.PlanMismatch(..)
+                        | store.ValidationFailed(..)
+                        | store.NewStore(..)
+                        | store.WindowsBacked(..)
+                        | store.WindowOpen(..)
+                        | store.IndexRevision(..),
+                ) => {
                     gather = false
                 },
                 Ok(_) => {},

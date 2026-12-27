@@ -436,7 +436,20 @@ fn tend_until(mut db: store.Db, merge: bool, what: String) waits {
         match view debt.did {
             Projected("far", Folded(_) | Published(_)) if !merge => return (),
             Projected("far", Merged(_)) if merge => return (),
-            _ => (),
+            Cut(..)
+                | store.Removed(..)
+                | store.Projected(
+                    _,
+                    store.Folded(..)
+                        | store.Paged(..)
+                        | store.Published(..)
+                        | store.Merging
+                        | store.Merged(..)
+                        | store.Dropped(..)
+                        | store.Reloaded
+                        | store.Idle,
+                )
+                | store.Idle => (),
         }
     }
     fail("\(what): no such fold or merge ran")

@@ -8,7 +8,7 @@ type Sources = store.Table[u64, Source]
 fn bind_sources(mut db: store.Db, mode: store.Mode) -> Sources waits {
     let mut d = match mode {
         Migrate => result.unwrap(store.declare_migrate(mut db)),
-        _ => result.unwrap(store.declare(db, mode)),
+        store.Open | Follower => result.unwrap(store.declare(db, mode)),
     }
     let codec: std.codec.Codec[Source] = std.codec.of()
     let decl = result.unwrap(store.declare_table_with(mut d, "sources", std.codec.key_u64(), codec))

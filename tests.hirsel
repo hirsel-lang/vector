@@ -78,7 +78,10 @@ fn run_query(
     ))
     match take ran {
         Committed(take done) => clone(done.value),
-        _ => fail("vector law: the transaction did not commit"),
+        store.Aborted(..)
+            | store.Failed(..)
+            | store.Refused(..)
+            | store.Stopped(..) => fail("vector law: the transaction did not commit"),
     }
 }
 
@@ -96,7 +99,9 @@ fn look_query(db: store.Db, near: Near, q: List[i8], k: u64) -> Found waits {
     ))
     match take looked {
         Seen(take seen) => clone(seen.value),
-        _ => fail("vector law: the look did not run"),
+        store.Failed(..)
+            | store.Refused(..)
+            | store.Stopped(..) => fail("vector law: the look did not run"),
     }
 }
 
@@ -257,7 +262,66 @@ fn history(clock: Clock, random: Random, metric: vector.Metric, seed: u64, mut t
                 }
                 building = false
             },
-            _ => fail("vector law: the query failed outside a build"),
+            Ok(..)
+                | Error(
+                    vector.Store(
+                        store.Held
+                            | store.NotFound
+                            | store.Corrupt(..)
+                            | store.Unsupported(..)
+                            | store.Io(..)
+                            | store.Poisoned(..)
+                            | store.JournalStopped(..)
+                            | store.Full(..)
+                            | store.Limit(..)
+                            | store.Schema(..)
+                            | store.Stale(..)
+                            | store.Decode(..)
+                            | store.Exists(..)
+                            | store.Missing(..)
+                            | store.Changed(..)
+                            | store.Conflict(..)
+                            | store.Undeclared(..)
+                            | store.NoLevel(..)
+                            | store.Behind(..)
+                            | store.Gone(..)
+                            | store.Unseen(..)
+                            | store.Diverged(..)
+                            | store.Foreign
+                            | store.MigrationFault
+                            | store.BelowFloor
+                            | store.ExportDirectory
+                            | store.Fenced(..)
+                            | store.Lost
+                            | store.Superseded(..)
+                            | store.Undecided
+                            | store.Declared(..)
+                            | store.NotCurrent(..)
+                            | store.Endpoint(..)
+                            | store.HistoryMissing(..)
+                            | store.Reclaimed(..)
+                            | store.Retired
+                            | store.PlaceRemoved
+                            | store.Remote(..)
+                            | store.Missed
+                            | store.Tiered(..)
+                            | store.NotReady(..)
+                            | store.Drift(..)
+                            | store.LimitsDiffer(..)
+                            | store.Attached(..)
+                            | store.Stream(..)
+                            | store.Latched(..)
+                            | store.UnsupportedDescribeVersion(..)
+                            | store.PlanMismatch(..)
+                            | store.ValidationFailed(..)
+                            | store.NewStore(..)
+                            | store.WindowsBacked(..)
+                            | store.WindowOpen(..)
+                            | store.IndexRevision(..),
+                    )
+                        | vector.Dimensions(..)
+                        | Shape(..),
+                ) => fail("vector law: the query failed outside a build"),
         }
     }
     while let Some(_) = result.unwrap(store.index_build_step(mut db, 7)) {}
@@ -392,7 +456,10 @@ fn extremes(clock: Clock, random: Random) -> Result[(), ()] waits {
     list.push(mut more, Put(0, take short))
     match run_query(mut db, l2_points, l2_near, take more, q, 4) {
         Error(Dimensions(4, 2)) => (),
-        _ => fail("vector extremes: a two-element code must refuse a four-element query"),
+        Ok(..)
+            | Error(
+                vector.Store(..) | vector.Dimensions(..) | Shape(..),
+            ) => fail("vector extremes: a two-element code must refuse a four-element query"),
     }
     let mut three: List[i8] = list.new()
     for _ in 0u64 .. 3 {
@@ -400,7 +467,10 @@ fn extremes(clock: Clock, random: Random) -> Result[(), ()] waits {
     }
     match look_query(db, l2_near, three, 4) {
         Error(Dimensions(3, 2)) => (),
-        _ => fail("vector extremes: the first row's length must refuse a three-element query"),
+        Ok(..)
+            | Error(
+                vector.Store(..) | vector.Dimensions(..) | Shape(..),
+            ) => fail("vector extremes: the first row's length must refuse a three-element query"),
     }
     result.unwrap(store.close(take db))
     let metrics: Inline[vector.Metric, 2] = [Dot, L2]
@@ -468,7 +538,7 @@ fn bind_code(
 ) -> (Points, Near, Far) waits {
     let mut d = match mode {
         Migrate => result.unwrap(store.declare_migrate(mut db)),
-        _ => result.unwrap(store.declare(db, mode)),
+        store.Open | Follower => result.unwrap(store.declare(db, mode)),
     }
     let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
     let mut decl = result
@@ -512,7 +582,10 @@ fn far_run(
     ))
     match take ran {
         Committed(take done) => clone(done.value),
-        _ => fail("ivf law: the transaction did not commit"),
+        store.Aborted(..)
+            | store.Failed(..)
+            | store.Refused(..)
+            | store.Stopped(..) => fail("ivf law: the transaction did not commit"),
     }
 }
 
@@ -542,7 +615,9 @@ fn far_read(
     ))
     match take looked {
         Seen(take seen) => clone(seen.value),
-        _ => fail("ivf law: the look did not run"),
+        store.Failed(..)
+            | store.Refused(..)
+            | store.Stopped(..) => fail("ivf law: the look did not run"),
     }
 }
 
@@ -560,7 +635,9 @@ fn far_exact(db: store.Db, far: Far, q: List[i8], k: u64) -> Found waits {
     ))
     match take looked {
         Seen(take seen) => clone(seen.value),
-        _ => fail("ivf law: the exact look did not run"),
+        store.Failed(..)
+            | store.Refused(..)
+            | store.Stopped(..) => fail("ivf law: the exact look did not run"),
     }
 }
 
@@ -1469,7 +1546,10 @@ fn both_run(
     ))
     match take ran {
         Committed(take done) => clone(done.value),
-        _ => fail("prefilter law: the transaction did not commit"),
+        store.Aborted(..)
+            | store.Failed(..)
+            | store.Refused(..)
+            | store.Stopped(..) => fail("prefilter law: the transaction did not commit"),
     }
 }
 
@@ -1494,7 +1574,9 @@ fn both_look(
     ))
     match take looked {
         Seen(take seen) => clone(seen.value),
-        _ => fail("prefilter law: the look did not run"),
+        store.Failed(..)
+            | store.Refused(..)
+            | store.Stopped(..) => fail("prefilter law: the look did not run"),
     }
 }
 

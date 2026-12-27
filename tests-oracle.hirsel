@@ -263,7 +263,10 @@ fn run_flat_oracle_case(
     }
     match view bad_seen.value {
         Error(Dimensions(_, _)) => (),
-        _ => fail("flat oracle: query_flat did not refuse wrong query dimensions"),
+        Ok(..)
+            | Error(
+                vector.Store(..) | vector.Dimensions(..) | Shape(..),
+            ) => fail("flat oracle: query_flat did not refuse wrong query dimensions"),
     }
 
     // 2. Bulk batch spanning multiple slabs (260 rows > 2 full 128-slot slabs,

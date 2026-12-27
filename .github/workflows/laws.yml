@@ -49,4 +49,5 @@ jobs:
         hirsel.ai/vector@1/tests/prefilter
         hirsel.ai/vector@1/tests/quantized_quality
         hirsel.ai/vector@1/tests/visible_embeddings
+        hirsel.ai/vector@1/vector/packed_offset_bounds
       floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 26}'

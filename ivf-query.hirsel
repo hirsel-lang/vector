@@ -991,7 +991,7 @@ fn ensure_probe[K, V](
         return Ok(())
     }
     if list.len(rotated_q) == 0 {
-        rotated_q = rotate_once_half(q, v.padded)
+        rotated_q = rotated_half(q, v.padded)
         list.fill(mut residual, v.padded, 0i32)
         list.fill(mut luts, v.padded * 4, 0u8)
     }

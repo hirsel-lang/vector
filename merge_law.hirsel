@@ -217,6 +217,43 @@ pub fn check_scan_sums() {
     }
 }
 
+// The rotation as defined: each round negates the coordinates whose bit is set
+// and multiplies by the matrix whose entry (i, j) is -1 to the number of bits
+// i and j share.
+fn rotation_signs(padded: u64) -> List[i64] {
+    let mut out: List[i64] = list.new()
+    let mut state = ROTATION_SEED
+    for i in 0u64 .. 3 * padded {
+        if i % 64 == 0 {
+            state = store.splitmix64(state)
+        }
+        list.push(mut out, 1 - 2 * int.narrow((state >> int.narrow(i % 64)) & 1))
+    }
+    take out
+}
+
+fn rotate(signs: List[i64], padded: u64, take x: List[i64]) -> List[i64] {
+    let mut y = take x
+    for round in 0u64 .. 3 {
+        for j in 0u64 .. padded {
+            y[j] *= signs[round * padded + j]
+        }
+        let mut h = 1u64
+        while h < padded {
+            for j in 0u64 .. padded {
+                if j & h == 0 {
+                    let a = y[j]
+                    let b = y[j + h]
+                    y[j] = a + b
+                    y[j + h] = a - b
+                }
+            }
+            h *= 2
+        }
+    }
+    take y
+}
+
 // One block of rows near and far from a centroid, whose bounds must be at
 // least RaBitQ's in f64 and above them by no more than the margin of g.
 pub fn check_bounds(metric: Metric, dims: u64) {
@@ -250,7 +287,7 @@ pub fn check_bounds(metric: Metric, dims: u64) {
     let t = Trained(id: None, clusters: 1, centroids: take centroids, rotated: list.new())
     let mut block = empty_block(padded)
     for slot in 0u64 .. BATCH {
-        let row = encode(t, metric, dims, padded, rotation, prepare(L2, codes[slot + 2]))
+        let row = encode(t, metric, dims, padded, prepare(L2, codes[slot + 2]))
         set_slot(mut block.head, padded, slot, row)
         if inline_codes(dims) {
             push_code(mut block.codes, codes[slot + 2])
@@ -260,8 +297,8 @@ pub fn check_bounds(metric: Metric, dims: u64) {
     let mut raw: Bytes = list.new()
     put_block(mut raw, block, dims)
     let mut rotated_c: Bytes = list.new()
-    for x in rotate(rotation, padded, widened(codes[0], padded)) {
-        list.put_word_le(mut rotated_c, (int.truncate(x >> 1) : u32))
+    for x in rotated_half(codes[0], padded) {
+        list.put_word_le(mut rotated_c, (int.truncate(x) : u32))
     }
     let mut residual: List[i32] = list.new()
     list.fill(mut residual, padded, 0i32)
@@ -276,7 +313,7 @@ pub fn check_bounds(metric: Metric, dims: u64) {
         m,
         score(metric, codes[1], codes[0]),
         d2,
-        rotate_once_half(codes[1], padded),
+        rotated_half(codes[1], padded),
         rotated_c,
         padded,
         mut residual,

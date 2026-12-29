@@ -556,3 +556,55 @@ fn packed_offset_bounds() {
         }
     }
 }
+
+@test
+fn packet_scores_match_scalar_at_the_floor() {
+    let widths: Inline[u64, 13] = [0, 15, 31, 32, 63, 64, 127, 128, 129, 160, 384, RUN, RUN + 32]
+    for n in widths {
+        let mut query = list.filled(n, -128i8)
+        let mut codes = list.filled(n, 127i8)
+        let mut raw: Bytes = b"pad"
+        for i in 0u64 .. n {
+            if n < RUN {
+                query[i] = int.truncate(109 * i + 127)
+                codes[i] = int.truncate(37 * i + 128)
+            }
+            list.push(mut raw, int.truncate(codes[i]))
+        }
+        list.push(mut raw, 42u8)
+        for metric in [L2, Dot] {
+            let expected = score(metric, query, codes)
+            let ready = prepare(metric, query)
+            assert(score_prepared_at(ready, raw, 3) == expected)
+            assert(score_prepared_i8(ready, codes) == expected)
+            let row = list.slice(raw, 3, 3 + n)
+            for floor in [int.I64_MIN, expected - 1, expected, expected + 1, 0i64] {
+                let actual = score_bounded_at(ready, row, 0, floor)
+                if expected >= floor {
+                    assert(actual == expected)
+                } else {
+                    assert(actual < floor)
+                }
+            }
+        }
+    }
+}
+
+@test
+fn rerank_floor_matches_sorted_scores() {
+    for r in [2u64, 3u64, 4u64, 5u64, 6u64, 10u64, 19u64, 20u64, 21u64, 100u64] {
+        let mut best = no_rows(1, r)
+        let mut scores: List[i64] = list.new()
+        for i in 0u64 .. 3 * r {
+            let value: i64 = int.narrow((i * 43 + i / 5) % 97) - 48
+            admit_score(mut best, value)
+            list.push(mut scores, value)
+            if list.len(scores) < r {
+                assert(bar_of(best) == None)
+            } else {
+                list.sort_ordered(mut scores)
+                assert(bar_of(best) == Some(scores[list.len(scores) - r]))
+            }
+        }
+    }
+}

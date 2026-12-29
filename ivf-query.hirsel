@@ -54,24 +54,45 @@ fn enters(best: Best, score: i64, key: Bytes) -> bool {
     list.len(best.top) < best.k || ranks_before(score, key, best.top[0])
 }
 
+// A four-way heap halves the number of levels to descend after
+// replacing the rerank floor.
 fn sink_score(mut scores: List[i64], from: u64) {
     let count = list.len(scores)
     let held = scores[from]
     let mut at = from
     loop {
-        let mut child = at * 2 + 1
-        if child >= count {
+        let start = at * 4 + 1
+        if start >= count {
             break
         }
-        let mut low = scores[child]
-        if child + 1 < count && scores[child + 1] < low {
-            child += 1
-            low = scores[child]
+        let mut child = start
+        if start + 3 < count {
+            let left = if scores[start] < scores[start + 1] {
+                start
+            } else {
+                start + 1
+            }
+            let right = if scores[start + 2] < scores[start + 3] {
+                start + 2
+            } else {
+                start + 3
+            }
+            child = if scores[left] < scores[right] {
+                left
+            } else {
+                right
+            }
+        } else {
+            for i in start + 1 .. count {
+                if scores[i] < scores[child] {
+                    child = i
+                }
+            }
         }
-        if held <= low {
+        if held <= scores[child] {
             break
         }
-        scores[at] = low
+        scores[at] = scores[child]
         at = child
     }
     scores[at] = held
@@ -102,8 +123,9 @@ fn admit_score(mut best: Best, score: i64) {
         if held < best.r {
             list.push(mut best.scores, score)
             if held + 1 == best.r {
-                for i in 0u64 .. best.r / 2 {
-                    sink_score(mut best.scores, best.r / 2 - 1 - i)
+                let parents = (best.r + 2) / 4
+                for i in 0u64 .. parents {
+                    sink_score(mut best.scores, parents - 1 - i)
                 }
             }
         } else if score > best.scores[0] {

@@ -129,6 +129,48 @@ fn score_packet_at(q: Prepared, code: Bytes, base: u64, at: u64) -> i64 {
     }
 }
 
+// Score at most RUN coordinates in whole packets. Fold the first two
+// separately only when their distance could already rule the row out.
+fn l2_run(lifted: Bytes, raw: Bytes, floor: i64) -> i64 {
+    let count = list.len(lifted)
+    let mut end = if count >= 128 && floor > -(64 * 255 * 255) {
+        64u64
+    } else {
+        count
+    }
+    let mut sum = 0i64
+    let mut at = 0u64
+    let flip: Simd[u8, 32] = simd.splat(128u8)
+    let low: Simd[i16, 16] = simd.splat(255i16)
+    loop {
+        let mut evens: Simd[i32, 8] = simd.splat(0i32)
+        let mut odds: Simd[i32, 8] = simd.splat(0i32)
+        while at < end {
+            let c = (list.lanes(raw, at) : Simd[u8, 32]) ^ flip
+            let a: Simd[u8, 32] = list.lanes(lifted, at)
+            let gap = simd.saturating_sub(a, c) | simd.saturating_sub(c, a)
+            let even = (simd.cast(gap) : Simd[i16, 16]) & low
+            let odd: Simd[i16, 16] = simd.cast((simd.cast(gap) : Simd[u16, 16]) >> 8)
+            evens = simd.wrapping_add(evens, simd.madd_i16(even, even))
+            odds = simd.wrapping_add(odds, simd.madd_i16(odd, odd))
+            at += 32
+        }
+        // Each half sums at most RUN / 2 squared byte gaps, below 2^32.
+        let pairs: Simd[u64, 4] = simd.cast(simd.wrapping_add(evens, odds))
+        let mut lanes: Inline[u64, 4] = [0; 4]
+        inline.set_lanes(mut lanes, 0, pairs)
+        let halves = int.wrapping_add(
+            int.wrapping_add(lanes[0], lanes[1]),
+            int.wrapping_add(lanes[2], lanes[3]),
+        )
+        sum -= int.narrow((halves >> 32) + (halves & 0xffffffff))
+        if sum < floor || end == count {
+            return sum
+        }
+        end = count
+    }
+}
+
 fn score_prepared_at(q: Prepared, code: Bytes, base: u64) -> i64 {
     score_bounded_at(q, code, base, int.I64_MIN)
 }
@@ -137,39 +179,24 @@ fn score_prepared_at(q: Prepared, code: Bytes, base: u64) -> i64 {
 // distance already below it can only decrease as more coordinates arrive.
 fn score_bounded_at(q: Prepared, code: Bytes, base: u64, floor: i64) -> i64 {
     let count = list.len(q.codes)
+    if q.metric == L2 && count <= RUN && count % 32 == 0 {
+        return l2_run(q.lifted, list.slice(code, base, base + count), floor)
+    }
     let whole = count / 32 * 32
     let flip: Simd[u8, 32] = simd.splat(128u8)
     let low: Simd[i16, 16] = simd.splat(255i16)
     let mut sum = 0i64
     let mut at = 0u64
     while at < whole {
-        let mut end = std.order.min(at + RUN, whole)
+        let end = std.order.min(at + RUN, whole)
         match q.metric {
             L2 => {
-                if at == 0 && whole >= 128 && floor > -(64 * 255 * 255) {
-                    end = 64
-                }
-                let mut evens: Simd[i32, 8] = simd.splat(0i32)
-                let mut odds: Simd[i32, 8] = simd.splat(0i32)
-                while at < end {
-                    let c = (list.lanes(code, base + at) : Simd[u8, 32]) ^ flip
-                    let a: Simd[u8, 32] = list.lanes(q.lifted, at)
-                    let gap = simd.saturating_sub(a, c) | simd.saturating_sub(c, a)
-                    let even = (simd.cast(gap) : Simd[i16, 16]) & low
-                    let odd: Simd[i16, 16] = simd.cast((simd.cast(gap) : Simd[u16, 16]) >> 8)
-                    evens = simd.wrapping_add(evens, simd.madd_i16(even, even))
-                    odds = simd.wrapping_add(odds, simd.madd_i16(odd, odd))
-                    at += 32
-                }
-                // Each half sums at most RUN / 2 squared byte gaps, below 2^32.
-                let pairs: Simd[u64, 4] = simd.cast(simd.wrapping_add(evens, odds))
-                let mut lanes: Inline[u64, 4] = [0; 4]
-                inline.set_lanes(mut lanes, 0, pairs)
-                let halves = int.wrapping_add(
-                    int.wrapping_add(lanes[0], lanes[1]),
-                    int.wrapping_add(lanes[2], lanes[3]),
+                sum += l2_run(
+                    list.slice(q.lifted, at, end),
+                    list.slice(code, base + at, base + end),
+                    floor - sum,
                 )
-                sum -= int.narrow((halves >> 32) + (halves & 0xffffffff))
+                at = end
                 if sum < floor {
                     return sum
                 }

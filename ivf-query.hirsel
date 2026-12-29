@@ -481,13 +481,43 @@ fn ranked_pairs(
     Ranking(pairs: take pairs, waiting: take waiting)
 }
 
-// The filter's verdict on a generation's key, decoded from its bytes.
-fn allowed_bytes[K, V](v: Ivf[K, V], filter: Filter, key: Bytes) -> Result[bool, Error] {
-    if let Every = filter {
-        return Ok(true)
+fn visible_slots[K, V](
+    v: Ivf[K, V],
+    filter: Filter,
+    tombstones: Option[Bytes],
+    base: u64,
+    raw: Bytes,
+    count: u64,
+    hits: u64,
+) -> Result[u64, Error] {
+    let mut live = hits
+    if let Some(tomb) = view tombstones {
+        live = live & ~tomb_mask(tomb, base)
     }
-    let decoded = std.codec.decode_key(store.key_codec(v.source), key) ?=> |e| Store(Decode(e))
-    Ok(allows(filter, v.ordinal, decoded))
+    let Only(bits) = filter else {
+        return Ok(live)
+    }
+    let codec = store.key_codec(v.source)
+    let ends = ends_at(v.padded, v.dims, count)
+    let keys = list.slice(raw, ends + count * 4, list.len(raw))
+    let mut from = 0u64
+    let mut passing = 0u64
+    for slot in 0u64 .. count {
+        if live == 0 {
+            break
+        }
+        let to: u64 = int.widen((list.word_le(raw, ends + slot * 4) : u32))
+        if live & 1 != 0 {
+            let decoded = std.codec.decode_key(codec, list.slice(keys, from, to))
+                ?=> |e| Store(Decode(e))
+            if std.bitset.contains(bits, (code.callable(v.ordinal))(decoded)) {
+                passing = passing | (1u64 << slot)
+            }
+        }
+        from = to
+        live = live >> 1
+    }
+    Ok(passing)
 }
 
 // Whether a generation newer than position `from` of `ids` places `key`,
@@ -551,9 +581,14 @@ fn tomb_set(mut b: Bytes, bit: u64) {
     }
 }
 
-fn tomb_get(b: Bytes, bit: u64) -> bool {
-    let byte = bit >> 3
-    byte < list.len(b) && (b[byte] & (1u8 << int.narrow(bit & 7))) != 0
+fn tomb_mask(b: Bytes, base: u64) -> u64 {
+    let start = base >> 3
+    let end = order.min(start + 5, list.len(b))
+    let mut word = 0u64
+    for i in start .. end {
+        word = word | (int.widen(b[i]) << ((i - start) * 8))
+    }
+    word >> (base & 7)
 }
 
 type CachedGens: shareable + send {
@@ -1026,6 +1061,31 @@ fn ensure_probe[K, V](
     Ok(())
 }
 
+fn visit_packed[K](
+    tx: store.Tx,
+    table: store.Table[K, Bytes],
+    key: K,
+    visit: scoped fn(Bytes) -> Result[(), Error],
+) -> Result[(), Error] {
+    match (store.fetch_current(tx, table, key) ?=> |e| Store(e)) {
+        Current(payload) => {
+            let mut off = 0u64
+            let raw = std.codec.take_bytes_view(payload, mut off) ?=> |e| Store(Decode(e))
+            if off != list.len(payload) {
+                return Error(Store(Decode(Trailing(off))))
+            }
+            visit(raw)
+        },
+        Older => {
+            let Some(raw) = (store.fetch(tx, table, key) ?=> |e| Store(e)) else {
+                return Error(Store(MigrationFault))
+            }
+            visit(raw)
+        },
+        Absent => Error(Store(MigrationFault)),
+    }
+}
+
 // Scans one zero-copy borrowed cluster chunk (`inline_codes(v.dims)`): runs
 // RaBitQ FastScan + 1-bit upper-bound pruning and exact AVX2 reranking
 // directly over the borrowed slab bytes without copying blocks or reading
@@ -1078,6 +1138,9 @@ fn scan_inline_chunk[K, V](
         let mut hits = 4294967295u64 >> int.narrow(BATCH - count)
         let worst = bar_of(best)
         if let (true, Some(bar_i64)) = (prune, worst) {
+            if v.metric == L2 && outside_l2(raw, count, c_score, bar_i64) {
+                continue
+            }
             ensure_probe(
                 v,
                 q,
@@ -1100,24 +1163,14 @@ fn scan_inline_chunk[K, V](
         }
         let c_base = codes_at(v.padded, count)
         let blk_slot_base = cluster_base + int.widen(blk) * BATCH
+        hits = visible_slots(v, filter, plan.tombstones, blk_slot_base, raw, count, hits)?
         while hits != 0 {
             let slot: u64 = int.widen(int.trailing_zeros(hits))
             hits = hits & (hits - 1)
-            if let Some(tomb) = view plan.tombstones {
-                if tomb_get(tomb, blk_slot_base + slot) {
-                    continue
-                }
-            }
             let bar = bar_of(best)
             if let (Some(p), Some(w)) = (view probe, bar) {
                 let past: f64 = float.widen(over[slot % 4 * 8 + slot / 4])
                 if float.lt(p.centre + past, to_f64(w)) {
-                    continue
-                }
-            }
-            if let Only(_) = filter {
-                let key = slot_key(raw, v.padded, v.dims, count, slot)
-                if !allowed_bytes(v, filter, key)? {
                     continue
                 }
             }
@@ -1149,7 +1202,7 @@ fn scan_inline_chunk[K, V](
 }
 
 // Scores the kept slots of `sections` for high-dim (`!inline_codes(dims)`),
-// whose codes one `fetch_many` reads, and admits each unmasked row.
+// borrowing current sections after batching cold demands.
 fn score_kept[K, V](
     tx: store.Tx,
     v: Ivf[K, V],
@@ -1172,49 +1225,58 @@ fn score_kept[K, V](
         let lot = view lots[s.lot]
         list.push(mut wanted, (lot.generation, lot.cluster, lot.blk, int.narrow(s.part)))
     }
-    let codes = store.fetch_many(tx, v.tables.codes, wanted) ?=> |e| Store(e)
+    store.prefetch_many(tx, v.tables.codes, wanted) ?=> |e| Store(e)
     let has_changed = list.len(changed) != 0
     let mut admitted = false
     for i in 0u64 .. list.len(sections) {
         let s = view sections[i]
-        let Some(section) = view codes[i] else {
-            return Error(Store(MigrationFault))
-        }
-        let lot = view lots[s.lot]
-        let block = list.slice(run_at(runs, lot.run)?, lot.from, lot.to)
-        let check_newer = !lot.tombstoned && lot.at + 1 < list.len(ids)
-        let section_start = s.part * slots
-        for j in s.from .. s.from + s.count {
-            let c = view kept[j]
-            let bar = bar_of(best)
-            if let Some(worst) = bar {
-                if float.lt(c.bound, to_f64(worst)) {
-                    continue
+        visit_packed(
+            tx,
+            v.tables.codes,
+            wanted[i],
+            scoped fn(section: Bytes) -> Result[(), Error] {
+                let lot = view lots[s.lot]
+                let block = list.slice(run_at(runs, lot.run)?, lot.from, lot.to)
+                let check_newer = !lot.tombstoned && lot.at + 1 < list.len(ids)
+                let section_start = s.part * slots
+                for j in s.from .. s.from + s.count {
+                    let c = view kept[j]
+                    let bar = bar_of(best)
+                    if let Some(worst) = bar {
+                        if float.lt(c.bound, to_f64(worst)) {
+                            continue
+                        }
+                    }
+                    let within = c.slot - section_start
+                    if list.len(section) < (within + 1) * v.dims {
+                        return Error(Store(MigrationFault))
+                    }
+                    let near = score_prepared_at(q, section, within * v.dims)
+                    if let Some(worst) = bar {
+                        if near < worst {
+                            continue
+                        }
+                    }
+                    if !has_changed
+                        && !check_newer
+                        && bar != Some(near)
+                        && score_only(mut best, near) {
+                        admitted = true
+                        continue
+                    }
+                    let key = slot_key(block, v.padded, v.dims, lot.count, c.slot)
+                    if bar == Some(near) && !enters(best, near, key)
+                        || has_changed && holds(changed, key)
+                        || check_newer
+                            && (shadowed(tx, v, ids, blooms, lot.at, key) ?=> |e| Store(e)) {
+                        continue
+                    }
+                    admitted = true
+                    admit(mut best, near, key)
                 }
-            }
-            let within = c.slot - section_start
-            if list.len(section) < (within + 1) * v.dims {
-                return Error(Store(MigrationFault))
-            }
-            let near = score_prepared_at(q, section, within * v.dims)
-            if let Some(worst) = bar {
-                if near < worst {
-                    continue
-                }
-            }
-            if !has_changed && !check_newer && bar != Some(near) && score_only(mut best, near) {
-                admitted = true
-                continue
-            }
-            let key = slot_key(block, v.padded, v.dims, lot.count, c.slot)
-            if bar == Some(near) && !enters(best, near, key)
-                || has_changed && holds(changed, key)
-                || check_newer && (shadowed(tx, v, ids, blooms, lot.at, key) ?=> |e| Store(e)) {
-                continue
-            }
-            admitted = true
-            admit(mut best, near, key)
-        }
+                Ok(())
+            },
+        )?
     }
     Ok(admitted)
 }
@@ -1593,6 +1655,9 @@ fn search_loaded[K, V](
             }
         }
     }
+    if !prune {
+        best.r = best.k
+    }
     let pairs = v.padded / 8
     let mut rotated_q: List[i32] = list.new()
     let mut residual: List[i32] = list.new()
@@ -1653,14 +1718,11 @@ fn search_loaded[K, V](
                 while first_blk < total_blks {
                     let n_blks = chunk_blocks(filled, first_blk)
                     let key: RunKey = (plan.id, int.narrow(pair.cluster), first_blk)
-                    match (store.fetch_current(tx, v.tables.blocks, key) ?=> |e| Store(e)) {
-                        Current(payload) => {
-                            let mut off = 0u64
-                            let raw = std.codec.take_bytes_view(payload, mut off)
-                                ?=> |e| Store(Decode(e))
-                            if off != list.len(payload) {
-                                return Error(Store(Decode(Trailing(off))))
-                            }
+                    visit_packed(
+                        tx,
+                        v.tables.blocks,
+                        key,
+                        scoped fn(raw: Bytes) -> Result[(), Error] {
                             scan_inline_chunk(
                                 tx,
                                 v,
@@ -1690,47 +1752,9 @@ fn search_loaded[K, V](
                                 mut probe,
                                 mut best,
                                 mut found,
-                            )?
+                            )
                         },
-                        Older => {
-                            let Some(
-                                raw,
-                            ) = (store.fetch(tx, v.tables.blocks, key) ?=> |e| Store(e)) else {
-                                return Error(Store(MigrationFault))
-                            }
-                            scan_inline_chunk(
-                                tx,
-                                v,
-                                prepared,
-                                q,
-                                ids,
-                                blooms,
-                                changed,
-                                plan,
-                                lineal,
-                                c_score,
-                                pair.cluster,
-                                first_blk,
-                                n_blks,
-                                filled,
-                                raw,
-                                filter,
-                                prune,
-                                m,
-                                pairs,
-                                mut rotated_q,
-                                mut residual,
-                                mut luts,
-                                mut prepared_l2,
-                                mut sums,
-                                mut over,
-                                mut probe,
-                                mut best,
-                                mut found,
-                            )?
-                        },
-                        Absent => return Error(Store(MigrationFault)),
-                    }
+                    )?
                     first_blk += CLUSTER_CHUNK_BLOCKS
                 }
                 if found || all_admit || !prune || option.is_some(bar_of(best)) {
@@ -1808,24 +1832,6 @@ fn search_loaded[K, V](
             let mut bar = 0.0f64
             let mut found = false
             while lot < end {
-                let worst = bar_of(best)
-                let full = option.is_some(worst)
-                if let (true, Some(score)) = (prune, worst) {
-                    bar = float.from_int(score)
-                    ensure_probe(
-                        v,
-                        q,
-                        lineal,
-                        c_score,
-                        cluster,
-                        m,
-                        mut rotated_q,
-                        mut residual,
-                        mut luts,
-                        mut prepared_l2,
-                        mut probe,
-                    )?
-                }
                 let run = run_at(runs, lots[lot].run)?
                 let blk = lots[lot].blk
                 let count = lots[lot].count
@@ -1842,6 +1848,28 @@ fn search_loaded[K, V](
                 if list.len(raw) < keys_at(v.padded, v.dims, count) {
                     return Error(Store(MigrationFault))
                 }
+                let worst = bar_of(best)
+                let full = option.is_some(worst)
+                if let (true, Some(score)) = (prune, worst) {
+                    if v.metric == L2 && outside_l2(raw, count, c_score, score) {
+                        lot += 1
+                        continue
+                    }
+                    bar = float.from_int(score)
+                    ensure_probe(
+                        v,
+                        q,
+                        lineal,
+                        c_score,
+                        cluster,
+                        m,
+                        mut rotated_q,
+                        mut residual,
+                        mut luts,
+                        mut prepared_l2,
+                        mut probe,
+                    )?
+                }
                 let mut hits = 4294967295u64 >> int.narrow(BATCH - count)
                 let mut centre = UNBOUNDED
                 if let Some(p) = view probe {
@@ -1852,6 +1880,7 @@ fn search_loaded[K, V](
                     centre = p.centre
                 }
                 let blk_slot_base = cluster_base + int.widen(blk) * BATCH
+                hits = visible_slots(v, filter, plan.tombstones, blk_slot_base, raw, count, hits)?
                 while hits != 0 {
                     let part = int.widen(int.trailing_zeros(hits)) / slots
                     let mut mine = hits & ((1u64 << int.narrow((part + 1) * slots)) - 1)
@@ -1861,20 +1890,6 @@ fn search_loaded[K, V](
                     while mine != 0 {
                         let slot: u64 = int.widen(int.trailing_zeros(mine))
                         mine = mine & (mine - 1)
-                        if let Some(tomb) = view plan.tombstones {
-                            if tomb_get(tomb, blk_slot_base + slot) {
-                                continue
-                            }
-                        }
-                        if let Only(_) = filter {
-                            if !allowed_bytes(
-                                v,
-                                filter,
-                                slot_key(raw, v.padded, v.dims, count, slot),
-                            )? {
-                                continue
-                            }
-                        }
                         let past: f64 = float.widen(over[slot % 4 * 8 + slot / 4])
                         let bound = centre + past
                         if float.lt(high, bound) {

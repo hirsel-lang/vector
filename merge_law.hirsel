@@ -254,9 +254,50 @@ fn rotate(signs: List[i64], padded: u64, take x: List[i64]) -> List[i64] {
     take y
 }
 
+// The midpoint is exactly tied at the cutoff. Vary its lane in a short
+// or full block, with the other rows at the centroid.
+fn check_l2_cutoff(dims: u64) {
+    let padded = padded_dims(dims)
+    let mut centre: List[i8] = list.new()
+    let mut q: List[i8] = list.new()
+    let mut midpoint: List[i8] = list.new()
+    list.fill(mut centre, dims, -127i8)
+    list.fill(mut q, dims, 127i8)
+    list.fill(mut midpoint, dims, 0i8)
+    centre[0] = -126
+    q[0] = 126
+    let mut centroids: Bytes = list.new()
+    push_code(mut centroids, centre)
+    let t = Trained(id: None, clusters: 1, centroids: take centroids, rotated: list.new())
+    let tied = encode(t, L2, dims, padded, prepare(L2, midpoint))
+    let far = encode(t, L2, dims, padded, prepare(L2, centre))
+    let bar = score(L2, q, midpoint)
+    let c_score = score(L2, q, centre)
+    let mut block = empty_block(padded)
+    for slot in 0u64 .. BATCH {
+        set_slot(mut block.head, padded, slot, tied)
+        list.push(mut block.keys, [int.truncate(slot)])
+        if inline_codes(dims) {
+            push_code(mut block.codes, midpoint)
+        }
+        let mut raw: Bytes = list.new()
+        put_block(mut raw, block, dims)
+        assert(!outside_l2(raw, slot + 1, c_score, bar))
+        assert(outside_l2(raw, slot + 1, c_score, bar + 32))
+        set_slot(mut block.head, padded, slot, far)
+        if inline_codes(dims) {
+            list.truncate(mut block.codes, slot * dims)
+            push_code(mut block.codes, centre)
+        }
+    }
+}
+
 // One block of rows near and far from a centroid, whose bounds must be at
 // least RaBitQ's in f64 and above them by no more than the margin of g.
 pub fn check_bounds(metric: Metric, dims: u64) {
+    if metric == L2 {
+        check_l2_cutoff(dims)
+    }
     let padded = padded_dims(dims)
     let pairs = padded / 8
     let rotation = rotation_signs(padded)

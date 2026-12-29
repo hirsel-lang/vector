@@ -204,6 +204,27 @@ fn section_slots(dims: u64) -> u64 {
     order.max(order.min(SECTION_BYTES / dims, BATCH), 1)
 }
 
+// For L2, ||q-c||² <= 2(||q-x||² + ||x-c||²). A contender x therefore
+// needs base = -||x-c||² <= centre / 2 - bar. Compare strictly after
+// rounding both sides upward so ties and rounding collisions survive.
+fn outside_l2(raw: Bytes, count: u64, centre: i64, bar: i64) -> bool {
+    if centre >= 2 * bar {
+        return false
+    }
+    let limit: Simd[f32, 4] = simd.splat(narrow_up(to_f64(centre) * 0.5 - to_f64(bar)))
+    let end = 4 * group_bytes(count)
+    let mut at = 0u64
+    while at < end {
+        let bits: Simd[u32, 4] = simd.cast((list.lanes(raw, at) : Simd[u8, 16]))
+        let beyond = simd.lt(limit, (simd.from_bits(bits) : Simd[f32, 4]))
+        if simd.bitmask((simd.cast(beyond) : Simd[u8, 16])) != 65535 {
+            return false
+        }
+        at += 16
+    }
+    true
+}
+
 // The FastScan kernel over one block: for each of its 32 vectors, the sum of
 // the query's 4-bit codes over the dimensions whose sign bit is set. The sum
 // of vector v is the little-endian u16 at byte (v % 2) * 32 + v / 2 * 2 of `out`.

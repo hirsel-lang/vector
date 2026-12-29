@@ -172,12 +172,13 @@ A delete is a mask. A merge writes each key's newest row among its
 inputs, read from its stored code, and encodes it again under the output's
 centroids. It writes a mask only when the merge may not drop masks.
 
-Centroids are trained once, by 8 rounds of k-means on a reservoir of up to
+Centroids are trained once, by up to 8 rounds of k-means on a reservoir of up to
 `32 · clusters` rows sampled across the whole source. The projection name
 seeds the sampler, so rebuilding the same source under the same name uses
 the same sample. Training starts with the first sampled row as a centroid,
 then takes the sampled row farthest from its nearest chosen centroid until
-it has `clusters` seeds. Training runs at a generation's first write, when
+it has `clusters` seeds. Training stops early if no centroid moves.
+Training runs at a generation's first write, when
 no live generation has trained centroids and the source has at least
 `4 · clusters` rows. The training commit's step budget covers the scan
 and clustering. Until training, a generation uses one zero centroid.
@@ -269,14 +270,16 @@ increasing primary key order. The query:
 3. Reads the runs of every cluster the budget is sure to reach with one
    `store.fetch_many`.
 4. Until it holds `10 · k` rows, scores every allowed row of a cluster from
-   its code. After that it quantizes the rotated query residual to 4 bits,
+   its code. After that, L2 can skip a whole block when its stored distances
+   to the centroid rule out every row, including ties. For remaining blocks
+   the query quantizes the rotated query residual to 4 bits,
    builds a lookup table, and the integer FastScan kernel sums the table
    over each block's sign plane, 32 vectors at a time. A row whose 1-bit
    estimate plus RaBitQ's error bound (ε0 = 1.9) is below the worst score
    held is skipped.
 5. Lets the rows left wait until there are `40 · k` of them or the read of
-   step 3 ends, across clusters, then fetches their code sections with
-   `store.fetch_many` and scores them exactly. A row that beats the list is
+   step 3 ends, across clusters, then prefetches their code sections and
+   scores them exactly from borrowed bytes. A row that beats the list is
    admitted unless the tail or a newer generation holds its key. A block
    whose rows are all skipped or filtered reads no section.
 
@@ -411,9 +414,9 @@ result with the disallowed rows removed. Form A is always exhaustive. Form
 B is exhaustive with no image, when it reads every cluster as below, in
 `query_ivf_exact`, or when it probes every cluster and the allowed rows
 number at most `10 · k`.
-There is no index per filter value. A filtered form B query reads the sign
-plane of every block it probes, but only the code sections of the allowed
-rows that survive the 1-bit bound.
+There is no index per filter value. Each block combines its survivors with
+the cached tombstones and the ordinals of its live keys. Only code sections
+containing a surviving allowed row are read.
 
 ### Filtered plans
 

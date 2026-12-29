@@ -356,8 +356,13 @@ fn signed_code(code: Bytes) -> List[i8] {
 }
 
 fn push_code(mut out: Bytes, code: List[i8]) {
-    for x in code {
-        list.push(mut out, int.truncate(x))
+    let packets = list.len(code) / 16
+    for packet in 0u64 .. packets {
+        let raw: Simd[i8, 16] = list.lanes(code, 16 * packet)
+        list.put_lanes(mut out, (simd.cast(raw) : Simd[u8, 16]), 16)
+    }
+    for i in 16 * packets .. list.len(code) {
+        list.push(mut out, int.truncate(code[i]))
     }
 }
 
@@ -632,41 +637,47 @@ fn seed_centroids(sample: List[Prepared], clusters: u64, dims: u64) -> Bytes {
     take centroids
 }
 
-// TRAIN_ROUNDS of k-means over `sample` from the centroids `t` holds. A
+// Up to TRAIN_ROUNDS of k-means, stopping at a fixed point. A
 // mean is rounded half away from zero, so it stays in i8; a cluster no
 // sample row is nearest keeps its centroid.
 fn lloyd(mut t: Trained, sample: List[Prepared], dims: u64) {
     let clusters = t.clusters
     for _ in 0u64 .. TRAIN_ROUNDS {
-        let mut sums: List[i64] = list.with_capacity(clusters * dims)
-        let mut counts: List[i64] = list.with_capacity(clusters)
-        for _ in 0u64 .. clusters * dims {
-            list.push(mut sums, 0i64)
-        }
-        for _ in 0u64 .. clusters {
-            list.push(mut counts, 0i64)
-        }
+        let mut sums: List[i64] = list.new()
+        let mut counts: List[i64] = list.new()
+        list.fill(mut sums, clusters * dims, 0i64)
+        list.fill(mut counts, clusters, 0i64)
         for row in sample {
             let c = nearest(t, dims, row)
             counts[c] = counts[c] + 1
+            let start = c * dims
             for j in 0u64 .. dims {
                 let x: i64 = int.widen(row.codes[j])
-                sums[c * dims + j] = sums[c * dims + j] + x
+                sums[start + j] = sums[start + j] + x
             }
         }
+        let mut moved = false
         for c in 0u64 .. clusters {
             let n = counts[c]
             if n > 0 {
+                let start = c * dims
                 for j in 0u64 .. dims {
-                    let s = sums[c * dims + j]
+                    let s = sums[start + j]
                     let mean = if s >= 0 {
                         (2 * s + n) / (2 * n)
                     } else {
                         0 - (0 - 2 * s + n) / (2 * n)
                     }
-                    t.centroids[c * dims + j] = int.truncate(mean)
+                    let next: u8 = int.truncate(mean)
+                    if next != t.centroids[start + j] {
+                        moved = true
+                        t.centroids[start + j] = next
+                    }
                 }
             }
+        }
+        if !moved {
+            break
         }
     }
 }

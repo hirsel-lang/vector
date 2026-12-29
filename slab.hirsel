@@ -157,18 +157,28 @@ fn slab_key(
     Ok(list.slice(raw, keys_at + from, keys_at + to))
 }
 
-// Mutable in-memory representation of a single slab during writes/batches.
+// Mutable in-memory representation of a single slab during writes/batches:
+// `ends` holds the end of each slot's key within `keys`, as the row does.
 type SlabBuf {
     dims: u64,
     used: u64,
     active_lo: u64,
     active_hi: u64,
     vectors: Bytes,
-    keys: List[Bytes]
+    ends: Bytes,
+    keys: Bytes
 }
 
 fn empty_slab(dims: u64) -> SlabBuf {
-    SlabBuf(dims: dims, used: 0, active_lo: 0, active_hi: 0, vectors: list.new(), keys: list.new())
+    SlabBuf(
+        dims: dims,
+        used: 0,
+        active_lo: 0,
+        active_hi: 0,
+        vectors: list.new(),
+        ends: list.new(),
+        keys: list.new(),
+    )
 }
 
 fn slab_layout(raw: Bytes, dims: u64) -> Result[(u64, u64, u64, u64, u64), store.Error] {
@@ -207,41 +217,75 @@ fn slab_layout(raw: Bytes, dims: u64) -> Result[(u64, u64, u64, u64, u64), store
 
 fn decode_slab(raw: Bytes, dims: u64) -> Result[SlabBuf, store.Error] {
     let (used, active_lo, active_hi, ends_at, keys_at) = slab_layout(raw, dims)?
-    let vectors = clone(list.slice(raw, SLAB_HDR, ends_at))
-    let mut keys: List[Bytes] = list.with_capacity(used)
     for slot in 0u64 .. used {
-        list.push(mut keys, clone(slab_key(raw, ends_at, keys_at, slot)?))
+        let _ = slab_key(raw, ends_at, keys_at, slot)?
     }
+    let mut vectors: Bytes = list.with_capacity((used + 1) * dims)
+    list.append(mut vectors, list.slice(raw, SLAB_HDR, ends_at))
+    let mut ends: Bytes = list.with_capacity((used + 1) * 4)
+    list.append(mut ends, list.slice(raw, ends_at, keys_at))
     Ok(SlabBuf(
         dims: dims,
         used: used,
         active_lo: active_lo,
         active_hi: active_hi,
         vectors: take vectors,
-        keys: take keys,
+        ends: take ends,
+        keys: clone(list.slice(raw, keys_at, list.len(raw))),
     ))
 }
 
 fn encode_slab(s: SlabBuf) -> Bytes {
-    let mut key_total = 0u64
-    for key in s.keys {
-        key_total += list.len(key)
-    }
-    let mut out: Bytes = list.with_capacity(SLAB_HDR + list.len(s.vectors) + s.used * 4 + key_total)
+    let mut out: Bytes = list.with_capacity(
+        SLAB_HDR + list.len(s.vectors) + list.len(s.ends) + list.len(s.keys),
+    )
     list.put_word_le(mut out, (int.narrow(s.dims) : u32))
     list.put_word_le(mut out, (int.narrow(s.used) : u32))
     list.put_word_le(mut out, s.active_lo)
     list.put_word_le(mut out, s.active_hi)
     list.append(mut out, s.vectors)
-    let mut end = 0u32
-    for key in s.keys {
-        end += int.narrow(list.len(key))
-        list.put_word_le(mut out, end)
-    }
-    for key in s.keys {
-        list.append(mut out, key)
-    }
+    list.append(mut out, s.ends)
+    list.append(mut out, s.keys)
     take out
+}
+
+fn held_span(s: SlabBuf, slot: u64) -> (u64, u64) {
+    let from: u64 = if slot == 0 {
+        0
+    } else {
+        int.widen((list.word_le(s.ends, slot * 4 - 4) : u32))
+    }
+    (from, int.widen((list.word_le(s.ends, slot * 4) : u32)))
+}
+
+fn held_key(s: SlabBuf, slot: u64) -> View[Bytes] in s {
+    let (from, to) = held_span(s, slot)
+    list.slice(s.keys, from, to)
+}
+
+// Names the vector just appended to `s`.
+fn slab_push_key(mut s: SlabBuf, key: Bytes) {
+    list.append(mut s.keys, key)
+    list.put_word_le(mut s.ends, (int.narrow(list.len(s.keys)) : u32))
+    slab_set_bit(mut s, s.used)
+    s.used += 1
+}
+
+fn slab_replace_key(mut s: SlabBuf, slot: u64, key: Bytes) {
+    let (from, to) = held_span(s, slot)
+    let mut keys: Bytes = list.with_capacity(list.len(s.keys) + list.len(key))
+    list.append(mut keys, list.slice(s.keys, 0, from))
+    list.append(mut keys, key)
+    list.append(mut keys, list.slice(s.keys, to, list.len(s.keys)))
+    s.keys = take keys
+    if to - from == list.len(key) {
+        return
+    }
+    for i in slot .. s.used {
+        let end: u32 = list.word_le(s.ends, i * 4)
+        let moved: u32 = int.narrow(int.widen(end) - (to - from) + list.len(key))
+        list.set_word_le(mut s.ends, i * 4, moved)
+    }
 }
 
 fn slab_set_bit(mut s: SlabBuf, slot: u64) {
@@ -303,22 +347,19 @@ fn slab_overwrite(mut s: SlabBuf, slot: u64, code: List[i8]) {
     }
 }
 
-fn slab_insert(mut s: SlabBuf, cap: u64, take key_raw: Bytes, code: List[i8]) -> Option[u64] {
+fn slab_insert(mut s: SlabBuf, cap: u64, key_raw: Bytes, code: List[i8]) -> Option[u64] {
     if let Some(slot) = slab_find_dead(s) {
         slab_overwrite(mut s, slot, code)
-        s.keys[slot] = take key_raw
+        slab_replace_key(mut s, slot, key_raw)
         slab_set_bit(mut s, slot)
         return Some(slot)
     }
     if s.used >= cap {
         return None
     }
-    let slot = s.used
     push_code(mut s.vectors, code)
-    list.push(mut s.keys, take key_raw)
-    s.used += 1
-    slab_set_bit(mut s, slot)
-    Some(slot)
+    slab_push_key(mut s, key_raw)
+    Some(s.used - 1)
 }
 
 fn remove_free_slab(mut free_slabs: List[u32], slab_id: u32) {
@@ -387,7 +428,7 @@ pub fn flat_put[K](mut tx: store.Tx, f: Flat[K], key: K, code: List[i8]) -> Resu
             id
         },
     }
-    let Some(slot) = slab_insert(mut target_slab, f.cap, take key_raw, code) else {
+    let Some(slot) = slab_insert(mut target_slab, f.cap, key_raw, code) else {
         return Error(Store(MigrationFault))
     }
     if slab_has_space(target_slab, f.cap) {
@@ -469,7 +510,7 @@ pub fn flat_put_many[K](
                 id
             },
         }
-        let Some(slot) = slab_insert(mut target_slab, f.cap, take key_raw, code) else {
+        let Some(slot) = slab_insert(mut target_slab, f.cap, key_raw, code) else {
             return Error(Store(MigrationFault))
         }
         if slab_has_space(target_slab, f.cap) {
@@ -592,8 +633,7 @@ pub fn flat_get[K](tx: store.Tx, f: Flat[K], key: K) -> Result[Option[List[i8]],
 // returns the resulting slab count.
 pub fn flat_compact[K](mut tx: store.Tx, f: Flat[K]) -> Result[u64, Error] {
     let mut old_ids: List[u32] = list.new()
-    let mut live_keys: List[Bytes] = list.new()
-    let mut live_vecs: Bytes = list.new()
+    let mut packed: List[SlabBuf] = list.new()
     {
         let mut cursor = store.range(tx, f.slabs, Unbounded, Unbounded) ?=> |e| Store(e)
         while let Some((slab_id, raw)) = (store.next_in(tx, mut cursor) ?=> |e| Store(e)) {
@@ -605,44 +645,37 @@ pub fn flat_compact[K](mut tx: store.Tx, f: Flat[K]) -> Result[u64, Error] {
                 } else {
                     (s.active_hi >> int.narrow(slot - 64)) & 1 != 0
                 }
-                if alive {
-                    list.push(mut live_keys, clone(s.keys[slot]))
-                    list.append(
-                        mut live_vecs,
-                        list.slice(s.vectors, slot * f.dims, (slot + 1) * f.dims),
-                    )
+                if !alive {
+                    continue
                 }
+                if list.len(packed) == 0 || packed[list.len(packed) - 1].used == f.cap {
+                    list.push(mut packed, empty_slab(f.dims))
+                }
+                let last = list.len(packed) - 1
+                list.append(
+                    mut packed[last].vectors,
+                    list.slice(s.vectors, slot * f.dims, (slot + 1) * f.dims),
+                )
+                slab_push_key(mut packed[last], held_key(s, slot))
             }
         }
     }
     for id in old_ids {
         let _ = store.delete(mut tx, f.slabs, id) ?=> |e| Store(e)
     }
-    let total = list.len(live_keys)
+    let codec = store.key_codec(f.locs)
     let mut next_slab = 0u32
     let mut free_slabs: List[u32] = list.new()
-    let mut i = 0u64
-    while i < total {
-        let count = order.min(f.cap, total - i)
-        let mut slab = empty_slab(f.dims)
-        slab.used = count
-        list.append(mut slab.vectors, list.slice(live_vecs, i * f.dims, (i + count) * f.dims))
-        for slot in 0u64 .. count {
-            let key_raw = clone(live_keys[i + slot])
-            let decoded = std.codec.decode_key(store.key_codec(f.locs), key_raw)
-                ?=> |e| {
-                    Store(Decode(e))
-                }
+    for slab in packed {
+        for slot in 0u64 .. slab.used {
+            let decoded = std.codec.decode_key(codec, held_key(slab, slot)) ?=> |e| Store(Decode(e))
             store.put(mut tx, f.locs, decoded, pack_loc(next_slab, slot)) ?=> |e| Store(e)
-            list.push(mut slab.keys, take key_raw)
-            slab_set_bit(mut slab, slot)
         }
         store.put(mut tx, f.slabs, next_slab, encode_slab(slab)) ?=> |e| Store(e)
-        if count < f.cap {
+        if slab.used < f.cap {
             list.push(mut free_slabs, next_slab)
         }
         next_slab += 1
-        i += count
     }
     save_flat_meta(mut tx, f, FlatMeta(next_slab: next_slab, free_slabs: take free_slabs))
         ?=> |e| Store(e)

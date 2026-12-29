@@ -479,8 +479,19 @@ fn packed_offset_bounds() {
     let ends = SLAB_HDR + 3
     let keys = ends + 12
     let valid = result.unwrap(decode_slab(raw, 1))
-    if valid.keys != slab.keys {
+    if encode_slab(valid) != raw {
         fail("slab key boundaries changed")
+    }
+    for key in [b"wxyz", b"", b"pq"] {
+        let mut reused = result.unwrap(decode_slab(raw, 1))
+        slab_clear_bit(mut reused, 1)
+        if slab_insert(mut reused, 3, key, [2i8]) != Some(1) {
+            fail("dead slab slot not reused")
+        }
+        let held = result.unwrap(decode_slab(encode_slab(reused), 1))
+        if held_key(held, 0) != b"a" || held_key(held, 1) != key || held_key(held, 2) != b"d" {
+            fail("reused slab slot changed another key")
+        }
     }
     for n in 0u64 .. list.len(raw) {
         let Error(MigrationFault) = decode_slab(list.slice(raw, 0, n), 1) else {
@@ -531,7 +542,7 @@ fn packed_offset_bounds() {
                     fail("valid chunk range changed")
                 }
                 let loaded = result.unwrap(decode_slab(mutated, 1))
-                if loaded.keys[1] != list.slice(b"abcd", int.widen(a), int.widen(b)) {
+                if held_key(loaded, 1) != list.slice(b"abcd", int.widen(a), int.widen(b)) {
                     fail("slab range selected other bytes")
                 }
             } else {

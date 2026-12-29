@@ -1500,7 +1500,7 @@ fn search_uncached[K, V](
         Every => None,
         Only(bits) => Some(std.bitset.count(bits)),
     }
-    if let Some(0) = passing {
+    if k == 0 || passing == Some(0) {
         return Ok(list.new())
     }
     let k = order.min(k, MOST_ROWS)
@@ -1512,9 +1512,6 @@ fn search_uncached[K, V](
     let prepared = prepare(v.metric, q)
     let Some(changed) = read_tail_rows(tx, v, prepared, k, filter, mut best)? else {
         return exact_scan(tx, v, q, k, filter)
-    }
-    if k == 0 {
-        return Ok(list.new())
     }
     let projection = store.projection_row(tx, v.decl) ?=> |e| Store(e)
     let Some(gens) = load_gens(tx, v, made_now(v), projection, false)? else {
@@ -1539,7 +1536,7 @@ fn search_cached[K, V](
         Every => None,
         Only(bits) => Some(std.bitset.count(bits)),
     }
-    if let Some(0) = passing {
+    if k == 0 || passing == Some(0) {
         return Ok(list.new())
     }
     let k = order.min(k, MOST_ROWS)
@@ -1552,9 +1549,6 @@ fn search_cached[K, V](
     let Some(changed) = read_tail_rows(tx, v, prepared, k, filter, mut best)? else {
         cache.inner = None
         return exact_scan(tx, v, q, k, filter)
-    }
-    if k == 0 {
-        return Ok(list.new())
     }
     let projection = store.projection_row(tx, v.decl) ?=> |e| Store(e)
     let hit = match view cache.inner {
@@ -1590,7 +1584,7 @@ fn search_with_cache[K, V](
         Every => None,
         Only(bits) => Some(std.bitset.count(bits)),
     }
-    if let Some(0) = passing {
+    if k == 0 || passing == Some(0) {
         return Ok(list.new())
     }
     let k = order.min(k, MOST_ROWS)
@@ -1602,9 +1596,6 @@ fn search_with_cache[K, V](
     let prepared = prepare(v.metric, q)
     let Some(changed) = read_tail_rows(tx, v, prepared, k, filter, mut best)? else {
         return exact_scan(tx, v, q, k, filter)
-    }
-    if k == 0 {
-        return Ok(list.new())
     }
     let projection = store.projection_row(tx, v.decl) ?=> |e| Store(e)
     if let Some(held) = view cache.inner {

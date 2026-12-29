@@ -1794,22 +1794,21 @@ fn ivf_merge[K, V](
             }
         },
     )?
-    let mut keys: List[Bytes] = list.new()
-    let mut spots: List[Spot] = list.new()
-    for (key, spot) in log.finish(take found) {
-        list.push(mut keys, clone(key))
+    let kept = log.finish(take found)
+    let mut spots: List[Spot] = list.with_capacity(list.len(kept))
+    for (_, spot) in kept {
         list.push(mut spots, spot)
     }
     let mask_hs = log.finish(take masked_hashes)
-    if list.len(keys) != 0 {
+    if list.len(kept) != 0 {
         let mut w = writer_of(tx, made, merge.into, t.clusters)?
         for h in mask_hs {
             bloom_set_hash(mut w.bloom, h)
         }
         let codes = codes_of(tx, made, spots)?
-        for i in 0u64 .. list.len(keys) {
+        for i in 0u64 .. list.len(kept) {
             let e = encode(t, made.metric, made.dims, made.padded, prepare(L2, codes[i]))
-            append(mut tx, made, mut w, clone(keys[i]), codes[i], take e)?
+            append(mut tx, made, mut w, clone(kept[i].0), codes[i], take e)?
         }
         finish(mut tx, made, take w)?
     } else if list.len(mask_hs) != 0 {

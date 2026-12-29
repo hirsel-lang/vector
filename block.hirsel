@@ -36,12 +36,12 @@ type Block {
 }
 
 // The bytes of one group of factors in a block of `count` slots.
-fn group_bytes(count: u64) -> u64 {
+fn group_bytes(count: u64) -> u64 noalloc {
     (count + 3) / 4 * 4
 }
 
 // Where the sign plane of a block of `count` slots starts.
-fn signs_at(count: u64) -> u64 {
+fn signs_at(count: u64) -> u64 noalloc {
     COLUMNS * group_bytes(count)
 }
 
@@ -73,7 +73,7 @@ fn keys_at(padded: u64, dims: u64, count: u64) -> u64 {
 fn empty_block(padded: u64) -> Block {
     let mut head: Bytes = list.new()
     list.fill(mut head, head_bytes(padded, BATCH), 0u8)
-    Block(head: take head, codes: list.new(), keys: list.new())
+    Block(head: take head, codes: list.new(), keys: list.with_capacity(BATCH))
 }
 
 fn set_slot(mut head: Bytes, padded: u64, slot: u64, row: Encoded) {
@@ -85,6 +85,48 @@ fn set_slot(mut head: Bytes, padded: u64, slot: u64, row: Encoded) {
     let signs = signs_at(BATCH)
     for p in 0u64 .. padded / 8 {
         head[signs + p * BATCH + slot] = row.signs[p]
+    }
+}
+
+// Copies one already-encoded slot's factors and sign plane straight from a
+// stored block of `src_count` slots into an open block header at `dst_slot`.
+fn copy_slot(
+    mut dst_head: Bytes,
+    padded: u64,
+    dst_slot: u64,
+    src_raw: Bytes,
+    src_count: u64,
+    src_slot: u64,
+) noalloc {
+    let src_group = group_bytes(src_count)
+    let src_f_col = src_slot % 4
+    let src_f_off = (src_slot / 4) * 4
+    let dst_base = (dst_slot % 4 * 8 + dst_slot / 4) * 4
+    let base_bits: u32 = list.word_le(src_raw, src_f_col * src_group + src_f_off)
+    let f_bits: u32 = list.word_le(src_raw, (4 + src_f_col) * src_group + src_f_off)
+    let g_bits: u32 = list.word_le(src_raw, (8 + src_f_col) * src_group + src_f_off)
+    let pop_bits: u16 = list.word_le(src_raw, (12 + src_slot % 2) * src_group + (src_slot / 2) * 2)
+    list.set_word_le(mut dst_head, dst_base, base_bits)
+    list.set_word_le(mut dst_head, dst_base + 128, f_bits)
+    list.set_word_le(mut dst_head, dst_base + 256, g_bits)
+    list.set_word_le(mut dst_head, 384 + (dst_slot % 2 * 16 + dst_slot / 2) * 2, pop_bits)
+    let dst_signs = signs_at(BATCH)
+    let src_signs = signs_at(src_count)
+    let pairs = padded / 8
+    if pairs == 0 {
+        return
+    }
+    let dst_last = dst_signs + (pairs - 1) * BATCH + dst_slot
+    let src_last = src_signs + (pairs - 1) * BATCH + src_slot
+    if dst_last >= list.len(dst_head) || src_last >= list.len(src_raw) {
+        return
+    }
+    let mut dst_off = dst_signs + dst_slot
+    let mut src_off = src_signs + src_slot
+    for _ in 0u64 .. pairs {
+        dst_head[dst_off] = src_raw[src_off]
+        dst_off += BATCH
+        src_off += BATCH
     }
 }
 

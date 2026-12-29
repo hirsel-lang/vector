@@ -50,10 +50,11 @@ jobs:
         hirsel.ai/vector@1/tests/quantized_quality
         hirsel.ai/vector@1/tests/visible_embeddings
         hirsel.ai/vector@1/vector/flat_refuses_damaged_slabs
+        hirsel.ai/vector@1/vector/ivf_merge_reuse_matches_reencode
         hirsel.ai/vector@1/vector/ivf_refuses_damaged_blocks
         hirsel.ai/vector@1/vector/nearest_keeps_the_first_exact_minimum_across_packet_boundaries
         hirsel.ai/vector@1/vector/packed_offset_bounds
         hirsel.ai/vector@1/vector/packet_scores_match_scalar_at_the_floor
         hirsel.ai/vector@1/vector/rerank_floor_matches_sorted_scores
         hirsel.ai/vector@1/vector/rotation_matches_every_scalar_coordinate
-      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 33}'
+      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 34}'

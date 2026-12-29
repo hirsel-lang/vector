@@ -917,3 +917,412 @@ fn ivf_refuses_damaged_blocks(clock: Clock, random: Random) -> Result[(), store.
     }
     Ok(())
 }
+
+// Adversarial law for the merge fast paths:
+// 1. `copy_slot` matches `set_slot(..., encode(...))` bit-for-bit across partial
+//    (`1..31`) and full (`32`) blocks for both inline (`16`) and sectioned (`384`)
+//    dimensions and both `L2` and `Dot`.
+// 2. Same-lineage/same-metric `ivf_merge` produces bit-for-bit identical stored
+//    block slots (`base, f, g, pop, signs`) to fresh `encode`, while switching
+//    metric (`L2 -> Dot`) forces re-encoding rather than copying stale `base`.
+// 3. `derive_lineage(..., same_lineage: true)` matches `same_lineage: false`
+//    byte-for-byte on both balanced (returns `None`) and skewed/bloated inputs.
+@test
+fn ivf_merge_reuse_matches_reencode(clock: Clock, random: Random) -> Result[(), store.Error] waits {
+    // Part 1: Direct `copy_slot` bit-exact parity across partial and full blocks.
+    for dims in [16u64, 384u64] {
+        let padded = padded_dims(dims)
+        let mut work = encoder(padded)
+        let mut state = 0x9182736455aabbccu64 ^ dims
+        let mut centroid: List[i8] = list.with_capacity(dims)
+        for _ in 0u64 .. dims {
+            state = store.splitmix64(state)
+            list.push(mut centroid, int.truncate(state))
+        }
+        let mut c_bytes: Bytes = list.with_capacity(dims)
+        push_code(mut c_bytes, centroid)
+        let t = Trained(id: None, clusters: 1, centroids: take c_bytes, rotated: list.new())
+        for metric in [L2, Dot] {
+            let mut rows: List[List[i8]] = list.with_capacity(BATCH)
+            let mut encs: List[Encoded] = list.with_capacity(BATCH)
+            for _ in 0u64 .. BATCH {
+                let mut r: List[i8] = list.with_capacity(dims)
+                for _ in 0u64 .. dims {
+                    state = store.splitmix64(state)
+                    list.push(mut r, int.truncate(state))
+                }
+                let e = encode(mut work, t, metric, prepare(L2, r))
+                list.push(mut rows, take r)
+                list.push(mut encs, take e)
+            }
+            for count in [1u64, 2u64, 3u64, 4u64, 5u64, 15u64, 17u64, 31u64, 32u64] {
+                let mut src = empty_block(padded)
+                for s in 0u64 .. count {
+                    set_slot(mut src.head, padded, s, encs[s])
+                    list.push(mut src.keys, [int.truncate(s)])
+                    if inline_codes(dims) {
+                        push_code(mut src.codes, rows[s])
+                    }
+                }
+                let mut src_raw: Bytes = list.new()
+                put_block(mut src_raw, src, dims)
+                let mut dst_copy = empty_block(padded)
+                let mut dst_ref = empty_block(padded)
+                // Copy in reversed slot order so dst_slot != src_slot exercises all column lanes.
+                for s in 0u64 .. count {
+                    let dst_slot = count - 1 - s
+                    copy_slot(mut dst_copy.head, padded, dst_slot, src_raw, count, s)
+                    set_slot(mut dst_ref.head, padded, dst_slot, encs[s])
+                }
+                if dst_copy.head != dst_ref.head {
+                    fail("copy_slot mismatch for dims=\(dims), count=\(count)")
+                }
+            }
+        }
+    }
+
+    // Part 2: End-to-end same-lineage merge bit-exact parity + metric switch re-encode
+    // + skewed derive_lineage parity.
+    for dims in [16u64, 384u64] {
+        let mut db = store.memory(
+            clock,
+            random,
+            store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+        )?
+        let mut d = store.declare(db, Migrate)?
+        let codec: std.codec.Codec[List[i8]] = std.codec.of_list()
+        let decl = store.declare_table_with(mut d, "pts", std.codec.key_u64(), codec)?
+        let pts = store.finish(mut d, take decl)?
+        let shape = Shape(dims: dims, clusters: 3, steps: 1099511627776u64)
+        let far = result
+            .unwrap(declare_ivf(
+            mut d,
+            pts,
+            "far",
+            L2,
+            code.describe(damaged_code),
+            code.describe(damaged_ordinal),
+            shape,
+        ))
+        let _ = store.seal(mut db, take d)?
+        // Two generations of 60 balanced rows across 3 well-separated clusters
+        // (108 surviving rows -> ~36/cluster = full 32-slot + partial blocks),
+        // with overlaps and deletes in gen 2.
+        for batch in 0u64 .. 2 {
+            let Committed(
+                _,
+            ) = store.run(
+                mut db,
+                None,
+                (store.copy_env(pts), dims, batch),
+                fn(mut tx, input) -> Result[(), store.Error] {
+                    let base_k = input.2 * 50
+                    for i in 0u64 .. 60 {
+                        let k = base_k + i
+                        let cls = k % 3
+                        let mut v: List[i8] = list.with_capacity(input.1)
+                        let mut st = store.splitmix64(k * 997 + input.2 * 31 + 7)
+                        for j in 0u64 .. input.1 {
+                            st = store.splitmix64(st)
+                            let delta: i8 = int.narrow(st % 15) - 7
+                            let base_val: i8 = if cls == 0 {
+                                -60i8
+                            } else if cls == 1 {
+                                60i8
+                            } else if j % 2 == 0 {
+                                -60i8
+                            } else {
+                                60i8
+                            }
+                            list.push(mut v, base_val + delta)
+                        }
+                        store.put(mut tx, input.0, k, v)?
+                    }
+                    if input.2 == 1 {
+                        let _ = store.delete(mut tx, input.0, 3u64)?
+                        let _ = store.delete(mut tx, input.0, 4u64)?
+                    }
+                    Ok(())
+                },
+            )? else {
+                fail("merge reuse seed failed")
+            }
+            loop {
+                let debt = result
+                    .unwrap(store.tend(
+                    mut db,
+                    store.Limits(rows: 256, byte_limit: 16777216, postings: 4096),
+                ))
+                if let Projected("far", Folded(_)) = view debt.did {
+                    break
+                }
+                if store.idle(debt) {
+                    break
+                }
+            }
+        }
+        // Trigger merge into a single generation using small page limits (16 rows/page)
+        // to exercise multi-page resume + has_existing_places.
+        loop {
+            let debt = result
+                .unwrap(store.tend(
+                mut db,
+                store.Limits(rows: 16, byte_limit: 16777216, postings: 4096),
+            ))
+            if let Projected("far", Merged(_)) = view debt.did {
+                break
+            }
+            if store.idle(debt) {
+                break
+            }
+        }
+        // Verify every single slot in the merged generation matches fresh `encode` bit-for-bit,
+        // and verify `derive_lineage(..., true) == derive_lineage(..., false)`.
+        let Seen(
+            checked,
+        ) = store.look(
+            store.reader(db)?,
+            store.snapshot(db),
+            Some(1099511627776),
+            (store.copy_env(far), store.copy_env(pts)),
+            fn(tx, input) -> Result[u64, store.Error] {
+                let v = view input.0
+                let src = view input.1
+                let row = store.projection_row(tx, v.decl)?
+                if list.len(row.generations) != 1 {
+                    return Error(MigrationFault)
+                }
+                let gen = row.generations[0].id
+                let Some(meta) = store.fetch(tx, v.tables.gens, gen)? else {
+                    return Error(MigrationFault)
+                }
+                let t = lineage_of(tx, v, meta.lineage)?
+                let d_fast = derive_lineage(tx, v, [gen], t, true)?
+                let d_slow = derive_lineage(tx, v, [gen], t, false)?
+                if d_fast != d_slow {
+                    return Error(MigrationFault)
+                }
+                // Direct boundary check for has_existing_places.
+                if !has_existing_places(tx, v, gen, None)? {
+                    return Error(MigrationFault)
+                }
+                let mut past_key: Bytes = list.new()
+                std.codec.encode_key(std.codec.key_u64(), mut past_key, 999999u64)
+                if has_existing_places(tx, v, gen, Some(take past_key))? {
+                    return Error(MigrationFault)
+                }
+                if has_existing_places(tx, v, gen + 10, None)? {
+                    return Error(MigrationFault)
+                }
+                let filled = fills_of(tx, v, gen, t.clusters)?
+                let mut work = encoder(v.padded)
+                let mut verified = 0u64
+                for c in 0u64 .. t.clusters {
+                    let n: u64 = int.widen(filled[c])
+                    if n == 0 {
+                        continue
+                    }
+                    let Some(
+                        chunk_raw,
+                    ) = store.fetch(tx, v.tables.blocks, (gen, int.narrow(c), 0u32))? else {
+                        return Error(MigrationFault)
+                    }
+                    let n_blks: u64 = int.widen(chunk_blocks(filled[c], 0))
+                    for blk in 0u64 .. n_blks {
+                        let count = block_count(filled[c], int.narrow(blk))
+                        let Some((b_from, b_to)) = chunk_block_bounds(chunk_raw, n_blks, blk) else {
+                            return Error(MigrationFault)
+                        }
+                        let blk_raw = list.slice(chunk_raw, b_from, b_to)
+                        let mut expected = empty_block(v.padded)
+                        for slot in 0u64 .. count {
+                            let kbytes = slot_key(blk_raw, v.padded, v.dims, count, slot)?
+                            let Ok(k) = std.codec.decode_key(std.codec.key_u64(), kbytes) else {
+                                return Error(MigrationFault)
+                            }
+                            let Some(code_val) = store.fetch(tx, src, k)? else {
+                                return Error(MigrationFault)
+                            }
+                            let e = encode(mut work, t, L2, prepare(L2, code_val))
+                            if e.cluster != c {
+                                return Error(MigrationFault)
+                            }
+                            set_slot(mut expected.head, v.padded, slot, e)
+                            verified += 1
+                        }
+                        let mut got = empty_block(v.padded)
+                        for slot in 0u64 .. count {
+                            copy_slot(mut got.head, v.padded, slot, blk_raw, count, slot)
+                        }
+                        if got.head != expected.head {
+                            return Error(MigrationFault)
+                        }
+                    }
+                }
+                Ok(verified)
+            },
+        )? else {
+            fail("merge reuse verification look stopped")
+        }
+        let verified = checked.value?
+        if verified != 108 {
+            fail("dims=\(dims): expected 108 verified merged rows, got \(verified)")
+        }
+
+        // Now add a skewed batch that bloats cluster 0 (> 2x target) and shrinks
+        // clusters 1 & 2 (< 1/4 target) and check
+        // derive_lineage(..., true) == derive_lineage(..., false) == Some(...),
+        // AND check metric switch L2 -> Dot forces re-encoding of `base`.
+        let Committed(
+            _,
+        ) = store.run(
+            mut db,
+            None,
+            (store.copy_env(pts), dims),
+            fn(mut tx, input) -> Result[(), store.Error] {
+                for k in 200u64 .. 650 {
+                    let mut v: List[i8] = list.with_capacity(input.1)
+                    let mut st = store.splitmix64(k * 131 + 19)
+                    for _ in 0u64 .. input.1 {
+                        st = store.splitmix64(st)
+                        let delta: i8 = int.narrow(st % 15) - 7
+                        list.push(mut v, -60i8 + delta)
+                    }
+                    store.put(mut tx, input.0, k, v)?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("skewed seed failed")
+        }
+        loop {
+            let debt = result
+                .unwrap(store.tend(
+                mut db,
+                store.Limits(rows: 512, byte_limit: 16777216, postings: 4096),
+            ))
+            if let Projected("far", Folded(_)) = view debt.did {
+                break
+            }
+            if store.idle(debt) {
+                break
+            }
+        }
+        let Seen(
+            skew_res,
+        ) = store.look(
+            store.reader(db)?,
+            store.snapshot(db),
+            Some(1099511627776),
+            store.copy_env(far),
+            fn(tx, v) -> Result[(bool, bool), store.Error] {
+                let row = store.projection_row(tx, v.decl)?
+                let mut ids: List[u32] = list.new()
+                for held in row.generations {
+                    list.push(mut ids, held.id)
+                }
+                let Some(meta) = store.fetch(tx, v.tables.gens, ids[0])? else {
+                    return Error(MigrationFault)
+                }
+                let t = lineage_of(tx, v, meta.lineage)?
+                let d_fast = derive_lineage(tx, v, ids, t, true)?
+                let d_slow = derive_lineage(tx, v, ids, t, false)?
+                Ok((d_fast == d_slow, option.is_some(d_fast)))
+            },
+        )? else {
+            fail("skew check look stopped")
+        }
+        let (skew_eq, skew_some) = skew_res.value?
+        if !skew_eq {
+            fail("dims=\(dims): skewed derive_lineage fast check disagreed with slow path")
+        }
+        if !skew_some {
+            fail("dims=\(dims): skewed derive_lineage unexpectedly returned None")
+        }
+
+        // Re-declare under Dot metric and merge: must re-encode `base` for Dot, not copy L2.
+        let mut d2 = store.declare(db, Migrate)?
+        let codec2: std.codec.Codec[List[i8]] = std.codec.of_list()
+        let decl2 = store.declare_table_with(mut d2, "pts", std.codec.key_u64(), codec2)?
+        let pts2 = store.finish(mut d2, take decl2)?
+        let far_dot = result
+            .unwrap(declare_ivf(
+            mut d2,
+            pts2,
+            "far",
+            Dot,
+            code.describe(damaged_code),
+            code.describe(damaged_ordinal),
+            shape,
+        ))
+        let _ = store.seal(mut db, take d2)?
+        loop {
+            let debt = result
+                .unwrap(store.tend(
+                mut db,
+                store.Limits(rows: 512, byte_limit: 16777216, postings: 4096),
+            ))
+            if store.idle(debt) {
+                break
+            }
+        }
+        let Seen(
+            dot_ok,
+        ) = store.look(
+            store.reader(db)?,
+            store.snapshot(db),
+            Some(1099511627776),
+            (store.copy_env(far_dot), store.copy_env(pts2)),
+            fn(tx, input) -> Result[bool, store.Error] {
+                let v = view input.0
+                let src = view input.1
+                let row = store.projection_row(tx, v.decl)?
+                let gen = row.generations[list.len(row.generations) - 1].id
+                let Some(meta) = store.fetch(tx, v.tables.gens, gen)? else {
+                    return Error(MigrationFault)
+                }
+                let t = lineage_of(tx, v, meta.lineage)?
+                let filled = fills_of(tx, v, gen, t.clusters)?
+                let mut work = encoder(v.padded)
+                for c in 0u64 .. t.clusters {
+                    if filled[c] == 0 {
+                        continue
+                    }
+                    let Some(
+                        chunk_raw,
+                    ) = store.fetch(tx, v.tables.blocks, (gen, int.narrow(c), 0u32))? else {
+                        return Error(MigrationFault)
+                    }
+                    let n_blks: u64 = int.widen(chunk_blocks(filled[c], 0))
+                    let count = block_count(filled[c], 0)
+                    let Some((b_from, b_to)) = chunk_block_bounds(chunk_raw, n_blks, 0) else {
+                        return Error(MigrationFault)
+                    }
+                    let blk_raw = list.slice(chunk_raw, b_from, b_to)
+                    let kbytes = slot_key(blk_raw, v.padded, v.dims, count, 0)?
+                    let Ok(k) = std.codec.decode_key(std.codec.key_u64(), kbytes) else {
+                        return Error(MigrationFault)
+                    }
+                    let Some(code_val) = store.fetch(tx, src, k)? else {
+                        return Error(MigrationFault)
+                    }
+                    let e_dot = encode(mut work, t, Dot, prepare(L2, code_val))
+                    let got_base: u32 = list.word_le(blk_raw, 0)
+                    if got_base != float.to_bits32(e_dot.base) {
+                        return Ok(false)
+                    }
+                }
+                Ok(true)
+            },
+        )? else {
+            fail("dot re-encode look stopped")
+        }
+        if !(dot_ok.value?) {
+            fail(
+                "dims=\(dims): metric switch L2 -> Dot copied stale L2 base instead of re-encoding",
+            )
+        }
+        store.close(take db)?
+    }
+    Ok(())
+}

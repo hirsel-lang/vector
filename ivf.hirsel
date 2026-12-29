@@ -227,26 +227,26 @@ fn hadamard(mut x: List[i32], n: u64) {
     while 4 * h <= n {
         let two = 2 * h
         let three = 3 * h
-        let mut i = 0u64
-        while i < n {
-            let mut j = i
-            let end = i + h
-            while j < end {
-                let a: Simd[i32, 8] = list.lanes(x, j)
-                let b: Simd[i32, 8] = list.lanes(x, int.wrapping_add(j, h))
-                let c: Simd[i32, 8] = list.lanes(x, int.wrapping_add(j, two))
-                let d: Simd[i32, 8] = list.lanes(x, int.wrapping_add(j, three))
-                let ab = simd.wrapping_add(a, b)
-                let ba = simd.wrapping_sub(a, b)
-                let cd = simd.wrapping_add(c, d)
-                let dc = simd.wrapping_sub(c, d)
-                list.set_lanes(mut x, j, simd.wrapping_add(ab, cd))
-                list.set_lanes(mut x, int.wrapping_add(j, h), simd.wrapping_add(ba, dc))
-                list.set_lanes(mut x, int.wrapping_add(j, two), simd.wrapping_sub(ab, cd))
-                list.set_lanes(mut x, int.wrapping_add(j, three), simd.wrapping_sub(ba, dc))
-                j += 8
+        // A group of four h-wide runs needs one butterfly per packet
+        // in its first run. Crossing bit h skips the other three runs.
+        let mut j = 0u64
+        while j < n {
+            let a: Simd[i32, 8] = list.lanes(x, j)
+            let b: Simd[i32, 8] = list.lanes(x, int.wrapping_add(j, h))
+            let c: Simd[i32, 8] = list.lanes(x, int.wrapping_add(j, two))
+            let d: Simd[i32, 8] = list.lanes(x, int.wrapping_add(j, three))
+            let ab = simd.wrapping_add(a, b)
+            let ba = simd.wrapping_sub(a, b)
+            let cd = simd.wrapping_add(c, d)
+            let dc = simd.wrapping_sub(c, d)
+            list.set_lanes(mut x, j, simd.wrapping_add(ab, cd))
+            list.set_lanes(mut x, int.wrapping_add(j, h), simd.wrapping_add(ba, dc))
+            list.set_lanes(mut x, int.wrapping_add(j, two), simd.wrapping_sub(ab, cd))
+            list.set_lanes(mut x, int.wrapping_add(j, three), simd.wrapping_sub(ba, dc))
+            j += 8
+            if j & h != 0 {
+                j += three
             }
-            i += 4 * h
         }
         h *= 4
     }
@@ -262,28 +262,38 @@ fn hadamard(mut x: List[i32], n: u64) {
     }
 }
 
+// The sign sequence depends only on the padded dimension, including when
+// two rounds draw from the same 64-bit word.
+fn rotation_masks(padded: u64) -> List[i32] {
+    let places: Simd[i32, 8] = simd.from([1, 2, 4, 8, 16, 32, 64, 128])
+    let mut masks: List[i32] = list.with_capacity(3 * padded)
+    let mut state = ROTATION_SEED
+    let mut bits = 0u64
+    for i in 0u64 .. 3 * padded / 8 {
+        if i % 8 == 0 {
+            state = store.splitmix64(state)
+            bits = state
+        }
+        let drawn: Simd[i32, 8] = simd.splat(int.truncate(bits))
+        list.put_lanes(mut masks, simd.eq(drawn & places, places), 8)
+        bits = bits >> 8
+    }
+    take masks
+}
+
 // Rotates `y`: three rounds of random signs and a Walsh-Hadamard transform,
 // in integers, with each coordinate halved. Unnormalized, so each round scales
 // the squared norm by the length exactly. Every coordinate is even after two
 // rounds, so halving before round three is exact, and it keeps every value of
 // a code, or of two codes' difference, within i32 for lengths up to MAX_PADDED:
 // 255 * 64 * 4096 * 64 / 2 < 2^31.
-fn rotate_half(mut y: List[i32]) {
+fn rotate_half(mut y: List[i32], masks: List[i32]) {
     let padded = list.len(y)
-    let places: Simd[i32, 8] = simd.from([1, 2, 4, 8, 16, 32, 64, 128])
-    let mut state = ROTATION_SEED
-    let mut bits = 0u64
-    let mut left = 0u64
     for round in 0u64 .. 3 {
+        let start = round * padded
         let mut j = 0u64
         while j < padded {
-            if left == 0 {
-                state = store.splitmix64(state)
-                bits = state
-                left = 64
-            }
-            let drawn: Simd[i32, 8] = simd.splat(int.truncate(bits))
-            let negated = simd.eq(drawn & places, places)
+            let negated: Simd[i32, 8] = list.lanes(masks, start + j)
             let raw: Simd[i32, 8] = list.lanes(y, j)
             let x = if round == 2 {
                 raw >> 1
@@ -291,8 +301,6 @@ fn rotate_half(mut y: List[i32]) {
                 raw
             }
             list.set_lanes(mut y, j, simd.wrapping_sub(x ^ negated, negated))
-            bits = bits >> 8
-            left -= 8
             j += 8
         }
         hadamard(mut y, padded)
@@ -309,7 +317,7 @@ fn rotated_half(v: List[i8], padded: u64) -> List[i32] {
         list.push(mut y, int.widen(v[i]))
     }
     list.fill(mut y, padded - list.len(y), 0i32)
-    rotate_half(mut y)
+    rotate_half(mut y, rotation_masks(padded))
     take y
 }
 
@@ -370,18 +378,19 @@ fn code_at(codes: Bytes, at: u64, dims: u64) -> View[Bytes] in codes {
     list.slice(codes, at * dims, at * dims + dims)
 }
 
-// The centroid nearest `row`, a code prepared for L2; the lowest on a tie.
-fn nearest(t: Trained, dims: u64, row: Prepared) -> u64 {
+// The nearest centroid and squared distance. Only a strictly better L2
+// score replaces the current winner, so a rejected prefix cannot win a tie.
+fn nearest(t: Trained, dims: u64, row: Prepared) -> (u64, i64) {
     let mut best = 0u64
-    let mut best_s = score_prepared(row, code_at(t.centroids, 0, dims))
+    let mut best_s = score_prepared_at(row, t.centroids, 0)
     for c in 1u64 .. t.clusters {
-        let here = score_prepared(row, code_at(t.centroids, c, dims))
+        let here = score_bounded_at(row, t.centroids, c * dims, best_s)
         if here > best_s {
             best = c
             best_s = here
         }
     }
-    best
+    (best, 0 - best_s)
 }
 
 type Encoded {
@@ -415,21 +424,19 @@ fn narrow_up(x: f64) -> f32 {
 }
 
 // Appends the differences of whole packets of 16 codes and their centroid's, and
-// returns the sums of their squares and of their products with the centroid.
+// returns their dot product with the centroid.
 // An i32 lane gains at most 2 * 255^2 a packet, for at most 256 packets.
-fn residual(mut out: List[i32], codes: List[i8], centroid: Bytes) -> (i64, i64) {
-    let mut squares: Simd[i32, 8] = simd.splat(0)
+fn residual(mut out: List[i32], codes: List[i8], centroid: Bytes) -> i64 {
     let mut products: Simd[i32, 8] = simd.splat(0)
     for packet in 0u64 .. list.len(codes) / 16 {
         let x: Simd[i8, 16] = list.lanes(codes, 16 * packet)
         let raw: Simd[u8, 16] = list.lanes(centroid, 16 * packet)
         let c = wide(simd.cast(raw))
         let apart = simd.wrapping_sub(wide(x), c)
-        squares = simd.wrapping_add(squares, simd.madd_i16(apart, apart))
         products = simd.wrapping_add(products, simd.madd_i16(apart, c))
         push_wide(mut out, apart)
     }
-    (lane_sum(squares), lane_sum(products))
+    lane_sum(products)
 }
 
 fn wide(x: Simd[i8, 16]) -> Simd[i16, 16] noalloc {
@@ -514,26 +521,35 @@ fn sign_plane(mut signs: Bytes, half: List[i32]) -> (u16, i64) {
     (pop, int.narrow(2 * (lanes[0] + lanes[1] + lanes[2] + lanes[3])))
 }
 
+type Encoder {
+    padded: u64,
+    masks: List[i32],
+    half: List[i32],
+}
+
+fn encoder(padded: u64) -> Encoder {
+    Encoder(padded, masks: rotation_masks(padded), half: list.with_capacity(padded))
+}
+
 // The RaBitQ code of one vector, prepared for L2, under lineage `t`: its nearest centroid, the
 // sign plane of its rotated residual, and the 1-bit estimator's factors.
-fn encode(t: Trained, metric: Metric, dims: u64, padded: u64, row: Prepared) -> Encoded {
-    let cluster = nearest(t, dims, row)
+fn encode(mut work: Encoder, t: Trained, metric: Metric, row: Prepared) -> Encoded {
+    let dims = list.len(row.codes)
+    let padded = work.padded
+    let (cluster, r2) = nearest(t, dims, row)
     let at = cluster * dims
-    let mut half: List[i32] = list.with_capacity(padded)
-    let (squares, products) = residual(mut half, row.codes, list.slice(t.centroids, at, at + dims))
-    let mut r2 = squares
-    let mut rc = products
-    for j in list.len(half) .. dims {
+    list.clear(mut work.half)
+    let mut rc = residual(mut work.half, row.codes, list.slice(t.centroids, at, at + dims))
+    for j in list.len(work.half) .. dims {
         let c = signed(t.centroids[at + j])
         let x: i64 = int.widen(row.codes[j])
-        r2 += (x - c) * (x - c)
         rc += (x - c) * c
-        list.push(mut half, int.narrow(x - c))
+        list.push(mut work.half, int.narrow(x - c))
     }
-    list.fill(mut half, padded - dims, 0i32)
-    rotate_half(mut half)
+    list.fill(mut work.half, padded - dims, 0i32)
+    rotate_half(mut work.half, work.masks)
     let mut signs: Bytes = list.with_capacity(padded / 8)
-    let (pop, sabs) = sign_plane(mut signs, half)
+    let (pop, sabs) = sign_plane(mut signs, work.half)
     let base = match metric {
         Dot => to_f64(rc),
         L2 => 0.0 - to_f64(r2),
@@ -648,7 +664,7 @@ fn lloyd(mut t: Trained, sample: List[Prepared], dims: u64) {
         list.fill(mut sums, clusters * dims, 0i64)
         list.fill(mut counts, clusters, 0i64)
         for row in sample {
-            let c = nearest(t, dims, row)
+            let (c, _) = nearest(t, dims, row)
             counts[c] = counts[c] + 1
             let start = c * dims
             for j in 0u64 .. dims {
@@ -1055,6 +1071,7 @@ type Open {
 // One page's appends to a generation: each touched cluster chunk is read at
 // most once and written once on chunk completion or page finish.
 type Writer {
+    encoder: Encoder,
     generation: u32,
     filled: List[u32],
     bloom: Bytes,
@@ -1078,6 +1095,7 @@ fn writer_of[K, V](
         empty_bloom()
     }
     Ok(Writer(
+        encoder: encoder(v.padded),
         generation: generation,
         filled: take filled,
         bloom: take bloom,
@@ -1358,8 +1376,8 @@ fn ivf_apply[K, V](
             return Error(MigrationFault)
         }
         let raw = ivf_code(v, delta.key, value)?
-        let e = encode(t, made.metric, made.dims, made.padded, prepare(L2, raw))
         if let Some(mut w) = writer {
+            let e = encode(mut w.encoder, t, made.metric, prepare(L2, raw))
             append(mut tx, made, mut w, take key, raw, take e)?
         }
         written += 1
@@ -1603,7 +1621,7 @@ fn derive_lineage[K, V](
         list.push(mut parts, Part(centroid: prepare(L2, centroid), members: list.new()))
     }
     for i in 0u64 .. s {
-        let c = nearest(base, dims, sample[i])
+        let (c, _) = nearest(base, dims, sample[i])
         list.push(mut parts[c].members, i)
     }
     let mut changed = false
@@ -1660,7 +1678,7 @@ fn derive_lineage[K, V](
         let mut left: List[u64] = list.new()
         let mut right: List[u64] = list.new()
         for m in parts[p].members {
-            if nearest(two, dims, sample[m]) == 0 {
+            if nearest(two, dims, sample[m]).0 == 0 {
                 list.push(mut left, m)
             } else {
                 list.push(mut right, m)
@@ -1807,7 +1825,7 @@ fn ivf_merge[K, V](
         }
         let codes = codes_of(tx, made, spots)?
         for i in 0u64 .. list.len(kept) {
-            let e = encode(t, made.metric, made.dims, made.padded, prepare(L2, codes[i]))
+            let e = encode(mut w.encoder, t, made.metric, prepare(L2, codes[i]))
             append(mut tx, made, mut w, clone(kept[i].0), codes[i], take e)?
         }
         finish(mut tx, made, take w)?

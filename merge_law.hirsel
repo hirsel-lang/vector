@@ -254,6 +254,42 @@ fn rotate(signs: List[i64], padded: u64, take x: List[i64]) -> List[i64] {
     take y
 }
 
+@test
+fn rotation_matches_every_scalar_coordinate() {
+    for dims in [1u64, 8u64, 9u64, 23u64, 64u64, 100u64, 384u64, 513u64, 2048u64, MAX_PADDED] {
+        let padded = padded_dims(dims)
+        let mut x: List[i32] = list.new()
+        let mut wide: List[i64] = list.new()
+        for i in 0u64 .. dims {
+            let value: i64 = int.narrow(i * 173 % 511)
+            list.push(mut x, int.narrow(value - 255))
+            list.push(mut wide, value - 255)
+        }
+        list.fill(mut x, padded - dims, 0i32)
+        list.fill(mut wide, padded - dims, 0i64)
+        let expected = rotate(rotation_signs(padded), padded, take wide)
+        rotate_half(mut x, rotation_masks(padded))
+        for i in 0u64 .. padded {
+            assert(2 * (int.widen(x[i]) : i64) == expected[i])
+        }
+    }
+}
+
+@test
+fn nearest_keeps_the_first_exact_minimum_across_packet_boundaries() {
+    for n in [15u64, 31u64, 64u64, 127u64, 128u64, 129u64, 384u64, 4096u64] {
+        let mut codes: Bytes = list.new()
+        let q = prepare(L2, list.filled(n, -128i8))
+        for ends in [(0u8, 3u8), (255u8, 0u8), (1u8, 2u8), (2u8, 0u8), (0u8, 2u8)] {
+            list.push(mut codes, int.wrapping_add(128u8, ends.0))
+            list.fill(mut codes, n - 2, 128u8)
+            list.push(mut codes, int.wrapping_add(128u8, ends.1))
+        }
+        let t = Trained(id: None, clusters: 5, centroids: take codes, rotated: list.new())
+        assert(nearest(t, n, q) == (3u64, 4i64))
+    }
+}
+
 // The midpoint is exactly tied at the cutoff. Vary its lane in a short
 // or full block, with the other rows at the centroid.
 fn check_l2_cutoff(dims: u64) {
@@ -269,8 +305,9 @@ fn check_l2_cutoff(dims: u64) {
     let mut centroids: Bytes = list.new()
     push_code(mut centroids, centre)
     let t = Trained(id: None, clusters: 1, centroids: take centroids, rotated: list.new())
-    let tied = encode(t, L2, dims, padded, prepare(L2, midpoint))
-    let far = encode(t, L2, dims, padded, prepare(L2, centre))
+    let mut work = encoder(padded)
+    let tied = encode(mut work, t, L2, prepare(L2, midpoint))
+    let far = encode(mut work, t, L2, prepare(L2, centre))
     let bar = score(L2, q, midpoint)
     let c_score = score(L2, q, centre)
     let mut block = empty_block(padded)
@@ -300,6 +337,7 @@ pub fn check_bounds(metric: Metric, dims: u64, seed: u64, near: bool) {
     }
     let padded = padded_dims(dims)
     let pairs = padded / 8
+    let mut work = encoder(padded)
     let rotation = rotation_signs(padded)
     let mut state = 0xb0d5u64 + dims + (seed << 32)
     let mut codes: List[List[i8]] = list.new()
@@ -337,7 +375,7 @@ pub fn check_bounds(metric: Metric, dims: u64, seed: u64, near: bool) {
     let t = Trained(id: None, clusters: 1, centroids: take centroids, rotated: list.new())
     let mut block = empty_block(padded)
     for slot in 0u64 .. BATCH {
-        let row = encode(t, metric, dims, padded, prepare(L2, codes[slot + 2]))
+        let row = encode(mut work, t, metric, prepare(L2, codes[slot + 2]))
         set_slot(mut block.head, padded, slot, row)
         if inline_codes(dims) {
             push_code(mut block.codes, codes[slot + 2])

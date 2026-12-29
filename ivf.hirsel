@@ -557,8 +557,8 @@ fn encode(t: Trained, metric: Metric, dims: u64, padded: u64, row: Prepared) -> 
             )
             / (xo * float.sqrt(n - 1.0))
     }
-    // base rounds up and g grows by more than the bound's f32 terms round, so
-    // no f32 bound is below the exact one.
+    // base rounds up and g grows by more than the g term rounds in f32. A probe
+    // allows for the f term, and `lifted` for the sum.
     Encoded(
         cluster: cluster,
         signs: take signs,

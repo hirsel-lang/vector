@@ -279,6 +279,12 @@ fn scan_block(signs: Bytes, luts: Bytes, pairs: u64, mut out: Bytes) {
     list.set_lanes(mut out, 32, high)
 }
 
+// A bound's last two f32 additions lose at most 2^-23 of it, so the exact bound
+// is not above this.
+fn lifted(bound: f64) -> f64 {
+    bound + float.abs(bound) / 4194304.0
+}
+
 // The slots of one block whose 1-bit bound, less the score of the cluster's
 // centroid, reaches `floor`, as a mask over all BATCH slots, where the bits past
 // the block's `count` say nothing. `sums` is what scan_block left for the block.

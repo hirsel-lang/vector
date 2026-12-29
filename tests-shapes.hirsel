@@ -671,9 +671,11 @@ fn ivf_scan_sums() {
 /// each row's own rotated residual.
 @test
 fn ivf_bounds() {
-    for dims in [32u64, 100u64, 128u64, 768u64, 2048u64] {
-        vector.check_bounds(L2, dims)
-        vector.check_bounds(Dot, dims)
+    for dims in [8u64, 32u64, 100u64, 128u64, 768u64, 2048u64] {
+        for seed in 0u64 .. 8 {
+            vector.check_bounds(L2, dims, seed, seed % 2 == 1)
+            vector.check_bounds(Dot, dims, seed, seed % 2 == 1)
+        }
     }
 }
 

@@ -425,10 +425,17 @@ fn probe_of(
     let delta = (hif - lof) / 15.0
     let totf: f64 = float.from_int(total)
     let d2f: f64 = float.from_int(d2)
+    let lo2 = 4.0 * m * lof
+    let delta2 = 4.0 * m * delta
+    let total2 = 2.0 * m * totf
+    // The f32 roundings of a bound's f term come to at most 2^-21 of what its
+    // parts can reach, whatever the row, so `total` gives that much back.
+    let n: f64 = float.from_int(padded)
+    let parts = (float.abs(lo2) + delta2 * 15.0) * n + float.abs(total2)
     Probe(
-        lo2: float.narrow(4.0 * m * lof),
-        delta2: float.narrow(4.0 * m * delta),
-        total: float.narrow(2.0 * m * totf),
+        lo2: float.narrow(lo2),
+        delta2: float.narrow(delta2),
+        total: float.narrow(total2 - parts / 2097152.0),
         centre: float.from_int(cluster_score),
         norm: float.narrow(m * float.sqrt(d2f)),
     )
@@ -1157,7 +1164,7 @@ fn scan_inline_chunk[K, V](
             if let Some(p) = view probe {
                 let signs = list.slice(raw, signs_at(count), head_bytes(v.padded, count))
                 scan_block(signs, luts, pairs, mut sums)
-                let floor = 0.0f32 - narrow_up(p.centre - float.from_int(bar_i64))
+                let floor = 0.0f32 - narrow_up(lifted(p.centre - float.from_int(bar_i64)))
                 hits = hits & bound_block(raw, count, sums, p, floor, mut over)
             }
         }
@@ -1169,7 +1176,7 @@ fn scan_inline_chunk[K, V](
             hits = hits & (hits - 1)
             let bar = bar_of(best)
             if let (Some(p), Some(w)) = (view probe, bar) {
-                let past: f64 = float.widen(over[slot % 4 * 8 + slot / 4])
+                let past = lifted(float.widen(over[slot % 4 * 8 + slot / 4]))
                 if float.lt(p.centre + past, to_f64(w)) {
                     continue
                 }
@@ -1875,7 +1882,7 @@ fn search_loaded[K, V](
                 if let Some(p) = view probe {
                     let signs = list.slice(raw, signs_at(count), head_bytes(v.padded, count))
                     scan_block(signs, luts, pairs, mut sums)
-                    let floor = 0.0f32 - narrow_up(p.centre - bar)
+                    let floor = 0.0f32 - narrow_up(lifted(p.centre - bar))
                     hits = hits & bound_block(raw, count, sums, p, floor, mut over)
                     centre = p.centre
                 }
@@ -1890,7 +1897,7 @@ fn search_loaded[K, V](
                     while mine != 0 {
                         let slot: u64 = int.widen(int.trailing_zeros(mine))
                         mine = mine & (mine - 1)
-                        let past: f64 = float.widen(over[slot % 4 * 8 + slot / 4])
+                        let past = lifted(float.widen(over[slot % 4 * 8 + slot / 4]))
                         let bound = centre + past
                         if float.lt(high, bound) {
                             high = bound

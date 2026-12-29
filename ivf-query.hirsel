@@ -12,6 +12,9 @@ fn ranks_before(score: i64, key: Bytes, c: Cand) -> bool {
     score > c.score || score == c.score && list.compare_bytes(key, c.key) == Less
 }
 
+// Rows are numbered in a u32, so no query finds more.
+const MOST_ROWS: u64 = 1 << 32
+
 // The rows a query holds: the `k` best with their keys and, when `r` is more
 // than `k`, the scores of the `r` best, whose lowest a 1-bit bound has to
 // reach. Once full, each is a heap whose root is the first to leave.
@@ -1500,6 +1503,7 @@ fn search_uncached[K, V](
     if let Some(0) = passing {
         return Ok(list.new())
     }
+    let k = order.min(k, MOST_ROWS)
     let r = match probes {
         Some(_) => RERANK * k,
         None => k,
@@ -1538,6 +1542,7 @@ fn search_cached[K, V](
     if let Some(0) = passing {
         return Ok(list.new())
     }
+    let k = order.min(k, MOST_ROWS)
     let r = match probes {
         Some(_) => RERANK * k,
         None => k,
@@ -1588,6 +1593,7 @@ fn search_with_cache[K, V](
     if let Some(0) = passing {
         return Ok(list.new())
     }
+    let k = order.min(k, MOST_ROWS)
     let r = match probes {
         Some(_) => RERANK * k,
         None => k,

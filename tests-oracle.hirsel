@@ -133,7 +133,7 @@ fn check_flat_against_oracle(
     mut state: u64,
     label: String,
 ) waits {
-    let ks: Inline[u64, 4] = [0, 1, 5, 16]
+    let ks: Inline[u64, 5] = [0, 1, 5, 16, 18446744073709551615]
     let mut half = std.bitset.new(512)
     for bit in 0u64 .. 512 {
         if bit % 2 == 0 {
@@ -639,13 +639,18 @@ fn verify_ivf_stage(
     let filters: List[vector.Filter] = [Every, Only(take half), Only(take one), Only(take none_f)]
     for qi in 0u64 .. 3 {
         let q = oracle_vec(mut state, dims, qi == 0)
+        let k = if qi == 1 {
+            18446744073709551615u64
+        } else {
+            10
+        }
         for f in filters {
-            let want = oracle_rank_map(model, metric, q, 10, clone(f))
+            let want = oracle_rank_map(model, metric, q, k, clone(f))
             let (
                 e_unc,
                 e_cac,
                 e_wrm,
-            ) = ivf_look_exact_all(db, clone(snap), far, mut cache, clone(warm), q, 10, clone(f))
+            ) = ivf_look_exact_all(db, clone(snap), far, mut cache, clone(warm), q, k, clone(f))
             if !same_hits(want, e_unc) || !same_hits(want, e_cac) || !same_hits(want, e_wrm) {
                 fail(
                     "ivf oracle (\(label), dims=\(dims)): exact query disagreed with brute-force oracle",
@@ -663,7 +668,7 @@ fn verify_ivf_stage(
                 mut cache,
                 clone(stale_warm),
                 q,
-                10,
+                k,
                 clone(f),
             )
             if !same_hits(want, e_stale) {
@@ -683,7 +688,7 @@ fn verify_ivf_stage(
                     mut cache,
                     clone(warm),
                     q,
-                    10,
+                    k,
                     probes,
                     clone(f),
                 )

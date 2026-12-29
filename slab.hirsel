@@ -761,7 +761,7 @@ pub fn query_flat[K](
         }
     }
     let prepared = prepare(f.metric, q)
-    let mut best: List[Cand] = list.with_capacity(k + 1)
+    let mut best: List[Cand] = list.with_capacity(order.min(k, 1023) + 1)
     let visited = store.visit_range(
         tx,
         f.slabs,

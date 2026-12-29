@@ -608,3 +608,115 @@ fn rerank_floor_matches_sorted_scores() {
         }
     }
 }
+
+fn is_refused(e: Option[Error]) -> bool {
+    if let Some(Store(MigrationFault)) = e {
+        true
+    } else {
+        false
+    }
+}
+
+fn put_damaged[K](mut db: store.Db, f: Flat[K], raw: Bytes) waits {
+    let done = result
+        .unwrap(store.run(
+        mut db,
+        None,
+        (store.copy_env(f), clone(raw)),
+        fn(mut tx, input) -> Result[(), store.Error] {
+            store.put(mut tx, input.0.slabs, 0u32, input.1)
+        },
+    ))
+    let Committed(_) = done else {
+        fail("the damaged slab was not stored")
+    }
+}
+
+// A location that names a slot its slab does not hold, or holds dead, is
+// refused by every operation that follows it, and so is a slab of another
+// width. Key 7 is at slab 0, slot 1.
+@test
+fn flat_refuses_damaged_slabs(clock: Clock, random: Random) -> Result[(), store.Error] waits {
+    let mut db = store.memory(
+        clock,
+        random,
+        store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+    )?
+    let mut d = store.declare(db, Migrate)?
+    let f = result.unwrap(declare_flat(mut d, "flat", 4, L2, code.describe(damaged_ordinal)))
+    let _ = store.seal(mut db, take d)?
+    let Committed(
+        _,
+    ) = store.run(
+        mut db,
+        None,
+        store.copy_env(f),
+        fn(mut tx, fl) -> Result[(), store.Error] {
+            store.put(mut tx, fl.locs, 7u64, 1u64)
+        },
+    )? else {
+        fail("the location was not stored")
+    }
+    // One live slot whose key is 64 bytes, so that slot 1's codes would still
+    // lie inside the row.
+    let mut key: Bytes = list.new()
+    list.fill(mut key, 64, 9u8)
+    let mut one = empty_slab(4)
+    let _ = option.unwrap(slab_insert(mut one, 8, key, [1i8, 1i8, 1i8, 1i8]))
+    let mut dead = empty_slab(4)
+    let _ = option.unwrap(slab_insert(mut dead, 8, key, [1i8, 1i8, 1i8, 1i8]))
+    let _ = option.unwrap(slab_insert(mut dead, 8, key, [2i8, 2i8, 2i8, 2i8]))
+    slab_clear_bit(mut dead, 1)
+    let mut wide = empty_slab(5)
+    let _ = option.unwrap(slab_insert(mut wide, 8, key, [1i8, 1i8, 1i8, 1i8, 1i8]))
+    let _ = option.unwrap(slab_insert(mut wide, 8, key, [2i8, 2i8, 2i8, 2i8, 2i8]))
+    for (name, slab) in [("past the last slot", one), ("dead", dead), ("another width", wide)] {
+        put_damaged(mut db, f, encode_slab(slab))
+        let Seen(
+            got,
+        ) = store.look(
+            store.reader(db)?,
+            store.snapshot(db),
+            Some(1099511627776),
+            store.copy_env(f),
+            fn(tx, fl) -> bool {
+                is_refused(result.err(flat_get(tx, fl, 7u64)))
+            },
+        )? else {
+            fail("\(name): flat_get stopped")
+        }
+        if !got.value {
+            fail("\(name): flat_get read it")
+        }
+        for op in 0u64 .. 4 {
+            let Committed(
+                refused,
+            ) = store.run(
+                mut db,
+                None,
+                (store.copy_env(f), op),
+                fn(mut tx, input) -> Result[bool, store.Error] {
+                    let code: List[i8] = [3i8, 3i8, 3i8, 3i8]
+                    let failed = match input.1 {
+                        0 => result.err(flat_put(mut tx, input.0, 7u64, code)),
+                        1 => result.err(flat_put_many(mut tx, input.0, [(7u64, code)])),
+                        2 => result.err(flat_delete(mut tx, input.0, 7u64)),
+                        _ => result.err(flat_delete_many(mut tx, input.0, [7u64])),
+                    }
+                    store.put(mut tx, input.0.locs, 7u64, 1u64)?
+                    Ok(is_refused(failed))
+                },
+            )? else {
+                fail("\(name): write \(op) stopped")
+            }
+            if !refused.value {
+                fail("\(name): write \(op) was accepted")
+            }
+        }
+    }
+    store.close(take db)
+}
+
+fn damaged_ordinal(k: u64) -> u64 {
+    k
+}

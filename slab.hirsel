@@ -215,6 +215,25 @@ fn slab_layout(raw: Bytes, dims: u64) -> Result[(u64, u64, u64, u64, u64), store
     Ok((used, active_lo, active_hi, ends_at, keys_at))
 }
 
+// Whether `slot` holds a live vector, given a slab's active words. A valid
+// slab has no bit set past its last slot.
+fn slot_live(active_lo: u64, active_hi: u64, slot: u64) -> bool {
+    if slot < 64 {
+        (active_lo >> int.narrow(slot)) & 1 != 0
+    } else {
+        slot < SLAB_MAX_CAP && (active_hi >> int.narrow(slot - 64)) & 1 != 0
+    }
+}
+
+// Where the codes of live slot `slot` start in a slab's row.
+fn live_codes_at(raw: Bytes, dims: u64, slot: u64) -> Result[u64, store.Error] {
+    let (_, active_lo, active_hi, _, _) = slab_layout(raw, dims)?
+    if !slot_live(active_lo, active_hi, slot) {
+        return Error(MigrationFault)
+    }
+    Ok(SLAB_HDR + slot * dims)
+}
+
 fn decode_slab(raw: Bytes, dims: u64) -> Result[SlabBuf, store.Error] {
     let (used, active_lo, active_hi, ends_at, keys_at) = slab_layout(raw, dims)?
     for slot in 0u64 .. used {
@@ -395,10 +414,7 @@ pub fn flat_put[K](mut tx: store.Tx, f: Flat[K], key: K, code: List[i8]) -> Resu
             return Error(Store(MigrationFault))
         }
         let mut raw_mut = take raw
-        let base = SLAB_HDR + slot * f.dims
-        if list.len(raw_mut) < base + f.dims {
-            return Error(Store(MigrationFault))
-        }
+        let base = live_codes_at(raw_mut, f.dims, slot) ?=> |e| Store(e)
         for j in 0u64 .. f.dims {
             raw_mut[base + j] = int.truncate(code[j])
         }
@@ -480,7 +496,7 @@ pub fn flat_put_many[K](
             let Some(mut slab) = load_cached_slab(tx, f, mut cache, slab_id) ?=> |e| Store(e) else {
                 return Error(Store(MigrationFault))
             }
-            if slot >= slab.used {
+            if !slot_live(slab.active_lo, slab.active_hi, slot) {
                 return Error(Store(MigrationFault))
             }
             slab_overwrite(mut slab, slot, code)
@@ -548,7 +564,7 @@ pub fn flat_delete[K](mut tx: store.Tx, f: Flat[K], key: K) -> Result[bool, Erro
         return Error(Store(MigrationFault))
     }
     let mut slab = decode_slab(raw, f.dims) ?=> |e| Store(e)
-    if slot >= slab.used {
+    if !slot_live(slab.active_lo, slab.active_hi, slot) {
         return Error(Store(MigrationFault))
     }
     slab_clear_bit(mut slab, slot)
@@ -582,7 +598,7 @@ pub fn flat_delete_many[K](mut tx: store.Tx, f: Flat[K], keys: List[K]) -> Resul
         let Some(mut slab) = load_cached_slab(tx, f, mut cache, slab_id) ?=> |e| Store(e) else {
             return Error(Store(MigrationFault))
         }
-        if slot >= slab.used {
+        if !slot_live(slab.active_lo, slab.active_hi, slot) {
             return Error(Store(MigrationFault))
         }
         slab_clear_bit(mut slab, slot)
@@ -622,10 +638,7 @@ pub fn flat_get[K](tx: store.Tx, f: Flat[K], key: K) -> Result[Option[List[i8]],
     let Some(raw) = store.fetch(tx, f.slabs, slab_id) ?=> |e| Store(e) else {
         return Error(Store(MigrationFault))
     }
-    let base = SLAB_HDR + slot * f.dims
-    if list.len(raw) < base + f.dims {
-        return Error(Store(MigrationFault))
-    }
+    let base = live_codes_at(raw, f.dims, slot) ?=> |e| Store(e)
     Ok(Some(signed_code(list.slice(raw, base, base + f.dims))))
 }
 
@@ -640,12 +653,7 @@ pub fn flat_compact[K](mut tx: store.Tx, f: Flat[K]) -> Result[u64, Error] {
             list.push(mut old_ids, slab_id)
             let s = decode_slab(raw, f.dims) ?=> |e| Store(e)
             for slot in 0u64 .. s.used {
-                let alive = if slot < 64 {
-                    (s.active_lo >> int.narrow(slot)) & 1 != 0
-                } else {
-                    (s.active_hi >> int.narrow(slot - 64)) & 1 != 0
-                }
-                if !alive {
+                if !slot_live(s.active_lo, s.active_hi, slot) {
                     continue
                 }
                 if list.len(packed) == 0 || packed[list.len(packed) - 1].used == f.cap {

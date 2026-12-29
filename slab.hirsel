@@ -698,16 +698,18 @@ fn scan_slab_mask[K](
                 flat_admit(mut best, k, s, key)
             }
         },
-        Only(_) => {
+        Only(bits) => {
+            let codec = store.key_codec(f.locs)
+            let ordinal = code.callable(f.ordinal)
             while mask != 0 {
                 let slot = slot_base + int.widen(int.trailing_zeros(mask))
                 mask = mask & (mask - 1)
                 let key = slab_key(raw, ends_at, keys_at, slot) ?=> |e| Store(e)
-                let decoded = std.codec.decode_key(store.key_codec(f.locs), key)
+                let decoded = std.codec.decode_key(codec, key)
                     ?=> |e| {
                         Store(Decode(e))
                     }
-                if !allows(filter, f.ordinal, decoded) {
+                if !std.bitset.contains(bits, ordinal(decoded)) {
                     continue
                 }
                 let s = score_prepared_at(prepared, raw, SLAB_HDR + slot * dims)

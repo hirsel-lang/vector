@@ -205,10 +205,10 @@ fn exact_scan[K, V](
     k: u64,
     filter: Filter,
 ) -> Result[List[Hit[K]], Error] {
-    let mut best: List[Hit[K]] = list.new()
     if k == 0 {
-        return Ok(take best)
+        return Ok(list.new())
     }
+    let mut best: TopK[K] = new_top_k(k)
     let prepared = prepare(v.metric, q)
     let mut rows = store.range(tx, v.source, Unbounded, Unbounded) ?=> |e| Store(e)
     while let Some((take key, take value)) = (store.next_in(tx, mut rows) ?=> |e| Store(e)) {
@@ -216,9 +216,12 @@ fn exact_scan[K, V](
             continue
         }
         let raw = exact_code(v, key, value)?
-        keep(mut best, k, Hit(key: take key, score: score_prepared_i8(prepared, raw)))
+        let total = score_prepared_i8(prepared, raw)
+        if list.len(best.hits) < best.k || total > best.hits[0].score {
+            admit_ranked(mut best, take key, total)
+        }
     }
-    Ok(take best)
+    Ok(finish_ranked(take best))
 }
 
 fn holds(sorted: List[Bytes], key: Bytes) -> bool {

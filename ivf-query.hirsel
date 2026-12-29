@@ -540,6 +540,9 @@ fn visible_slots[K, V](
         }
         let to: u64 = int.widen((list.word_le(raw, ends + slot * 4) : u32))
         if live & 1 != 0 {
+            if from > to || to > list.len(keys) {
+                return Error(Store(MigrationFault))
+            }
             let decoded = std.codec.decode_key(codec, list.slice(keys, from, to))
                 ?=> |e| Store(Decode(e))
             if std.bitset.contains(bits, (code.callable(v.ordinal))(decoded)) {
@@ -1164,7 +1167,7 @@ fn scan_inline_chunk[K, V](
             return Error(Store(MigrationFault))
         }
         let raw = list.slice(chunk_raw, b_from, b_to)
-        if list.len(raw) < keys_at(v.padded, v.dims, count) {
+        if block_end(raw, 0, v.padded, v.dims, count) != Some(list.len(raw)) {
             return Error(Store(MigrationFault))
         }
         let mut hits = 4294967295u64 >> int.narrow(BATCH - count)
@@ -1216,7 +1219,7 @@ fn scan_inline_chunk[K, V](
                 found = true
                 continue
             }
-            let key = slot_key(raw, v.padded, v.dims, count, slot)
+            let key = slot_key(raw, v.padded, v.dims, count, slot) ?=> |e| Store(e)
             if bar == Some(near) && !enters(best, near, key) {
                 continue
             }
@@ -1296,7 +1299,7 @@ fn score_kept[K, V](
                         admitted = true
                         continue
                     }
-                    let key = slot_key(block, v.padded, v.dims, lot.count, c.slot)
+                    let key = slot_key(block, v.padded, v.dims, lot.count, c.slot) ?=> |e| Store(e)
                     if bar == Some(near) && !enters(best, near, key)
                         || has_changed && holds(changed, key)
                         || check_newer
@@ -1871,7 +1874,7 @@ fn search_loaded[K, V](
                 lots[lot].from = start
                 lots[lot].to = stop
                 let raw = list.slice(run, start, stop)
-                if list.len(raw) < keys_at(v.padded, v.dims, count) {
+                if block_end(raw, 0, v.padded, v.dims, count) != Some(list.len(raw)) {
                     return Error(Store(MigrationFault))
                 }
                 let worst = bar_of(best)

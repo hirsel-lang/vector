@@ -379,7 +379,7 @@ pub fn check_bounds(metric: Metric, dims: u64, seed: u64, near: bool) {
     // A block of fewer rows is stored narrower, reads back as it was and gives
     // its rows the same bounds.
     for count in [1u64, 4u64, 6u64, 19u64, 29u64] {
-        let mut part = block_of(raw, padded, dims, BATCH)
+        let mut part = result.unwrap(block_of(raw, padded, dims, BATCH))
         list.truncate(mut part.keys, count)
         if inline_codes(dims) {
             list.truncate(mut part.codes, count * dims)
@@ -387,7 +387,7 @@ pub fn check_bounds(metric: Metric, dims: u64, seed: u64, near: bool) {
         let mut stored: Bytes = list.new()
         put_block(mut stored, part, dims)
         let mut again: Bytes = list.new()
-        put_block(mut again, block_of(stored, padded, dims, count), dims)
+        put_block(mut again, result.unwrap(block_of(stored, padded, dims, count)), dims)
         if block_end(stored, 0, padded, dims, count) != Some(list.len(stored)) || again != stored {
             fail("\(dims) dimensions: a block of \(count) rows reads back as another")
         }
@@ -717,6 +717,165 @@ fn flat_refuses_damaged_slabs(clock: Clock, random: Random) -> Result[(), store.
     store.close(take db)
 }
 
+fn damaged_code(_k: u64, v: List[i8]) -> Result[List[i8], Capacity] {
+    Ok(clone(v))
+}
+
 fn damaged_ordinal(k: u64) -> u64 {
     k
+}
+
+// A block whose key ends run backwards or past its keys, and one that holds
+// another number of rows than its fills say, is refused where a query reads it.
+@test
+fn ivf_refuses_damaged_blocks(clock: Clock, random: Random) -> Result[(), store.Error] waits {
+    for dims in [16u64, 1024u64] {
+        let mut db = store.memory(
+            clock,
+            random,
+            store.writer_opening(Memory, 1074790400u64, store.default_settings()),
+        )?
+        let mut d = store.declare(db, Migrate)?
+        let codec: std.codec.Codec[List[i8]] = std.codec.of_list()
+        let decl = store.declare_table_with(mut d, "pts", std.codec.key_u64(), codec)?
+        let pts = store.finish(mut d, take decl)?
+        let far = result
+            .unwrap(declare_ivf(
+            mut d,
+            pts,
+            "far",
+            L2,
+            code.describe(damaged_code),
+            code.describe(damaged_ordinal),
+            Shape(dims: dims, clusters: 1, steps: 1099511627776u64),
+        ))
+        let _ = store.seal(mut db, take d)?
+        let Committed(
+            _,
+        ) = store.run(
+            mut db,
+            None,
+            (store.copy_env(pts), dims),
+            fn(mut tx, input) -> Result[(), store.Error] {
+                for r in 0u64 .. 8 {
+                    let mut v: List[i8] = list.new()
+                    list.fill(mut v, input.1, int.narrow(r))
+                    store.put(mut tx, input.0, r, v)?
+                }
+                Ok(())
+            },
+        )? else {
+            fail("the rows were not stored")
+        }
+        for _ in 0u64 .. 100 {
+            let debt = result
+                .unwrap(store.tend(
+                mut db,
+                store.Limits(rows: 1024, byte_limit: 67108864, postings: 10000),
+            ))
+            if store.idle(debt) {
+                break
+            }
+        }
+        let Seen(
+            held,
+        ) = store.look(
+            store.reader(db)?,
+            store.snapshot(db),
+            Some(1099511627776),
+            store.copy_env(far),
+            fn(tx, v) -> Result[((RunKey, Bytes), (u32, Bytes)), store.Error] {
+                let mut blocks = store.range(tx, v.tables.blocks, Unbounded, Unbounded)?
+                let mut fills = store.range(tx, v.tables.fills, Unbounded, Unbounded)?
+                let (
+                    Some(block),
+                    Some(fill),
+                ) = (store.next_in(tx, mut blocks)?, store.next_in(tx, mut fills)?) else {
+                    return Error(MigrationFault)
+                }
+                Ok((block, fill))
+            },
+        )? else {
+            fail("the first block was not read")
+        }
+        let ((at, block), (generation, fill)) = clone(held.value)?
+        // The chunk's header is one word, for its one block of eight rows.
+        let ends = 4 + ends_at(far.padded, dims, 8)
+        let mut cases: List[(String, Bytes, Bytes)] = [("whole", clone(block), clone(fill))]
+        for slot in 0u64 .. 8 {
+            let mut bad = clone(block)
+            list.set_word_le(mut bad, ends + slot * 4, 0xffffffffu32)
+            list.push(mut cases, ("end \(slot) past the keys", take bad, clone(fill)))
+        }
+        for slot in 1u64 .. 8 {
+            let mut bad = clone(block)
+            list.set_word_le(mut bad, ends + slot * 4, 0u32)
+            list.push(mut cases, ("end \(slot) before the last", take bad, clone(fill)))
+        }
+        for rows in [1u32, 4u32, 7u32, 9u32] {
+            let mut bad = clone(fill)
+            list.set_word_le(mut bad, 8, rows)
+            list.push(mut cases, ("fills of \(rows) rows", clone(block), take bad))
+        }
+        for (name, bad_block, bad_fill) in cases {
+            let Committed(
+                _,
+            ) = store.run(
+                mut db,
+                None,
+                (store.copy_env(far), clone(at), clone(bad_block), generation, clone(bad_fill)),
+                fn(mut tx, input) -> Result[(), store.Error] {
+                    store.put(mut tx, input.0.tables.blocks, input.1, input.2)?
+                    store.put(mut tx, input.0.tables.fills, input.3, input.4)
+                },
+            )? else {
+                fail("\(name): not stored")
+            }
+            for filtered in [false, true] {
+                let looked = store.look(
+                    store.reader(db)?,
+                    store.snapshot(db),
+                    Some(1099511627776),
+                    (store.copy_env(far), filtered, dims),
+                    fn(tx, input) -> Option[u64] {
+                        let mut q: List[i8] = list.new()
+                        list.fill(mut q, input.2, 0i8)
+                        let mut bits = std.bitset.new(16)
+                        for i in 0u64 .. 16 {
+                            std.bitset.set(mut bits, i)
+                        }
+                        let filter = if input.1 {
+                            Only(take bits)
+                        } else {
+                            Every
+                        }
+                        let found = query_ivf_exact(tx, input.0, q, 8, filter)
+                        if let Ok(hits) = view found {
+                            return Some(list.len(hits))
+                        }
+                        if is_refused(result.err(take found)) {
+                            None
+                        } else {
+                            Some(99)
+                        }
+                    },
+                )?
+                let Seen(answer) = looked else {
+                    fail("\(dims) dimensions, \(name), filtered \(filtered): the query stopped")
+                }
+                let want = if name == "whole" {
+                    Some(8u64)
+                } else {
+                    None
+                }
+                if answer.value != want {
+                    fail(
+                        "\(dims) dimensions, \(name), filtered \(filtered): \(option.unwrap_or(answer.value, 0)) hits",
+                    )
+                }
+            }
+        }
+        store.close(take db)?
+    }
+    Ok(())
 }

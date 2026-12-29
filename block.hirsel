@@ -132,8 +132,15 @@ fn block_end(run: Bytes, from: u64, padded: u64, dims: u64, count: u64) -> Optio
     Some(end)
 }
 
-// The key of slot `slot` in a block of `count` slots.
-fn slot_key(raw: Bytes, padded: u64, dims: u64, count: u64, slot: u64) -> View[Bytes] in raw {
+// The key of slot `slot` in a block of `count` slots, which `raw` holds at
+// least up to its keys.
+fn slot_key(
+    raw: Bytes,
+    padded: u64,
+    dims: u64,
+    count: u64,
+    slot: u64,
+) -> Result[View[Bytes], store.Error] in raw {
     let ends = ends_at(padded, dims, count)
     let k_at = ends + count * 4
     let from: u32 = if slot == 0 {
@@ -142,10 +149,13 @@ fn slot_key(raw: Bytes, padded: u64, dims: u64, count: u64, slot: u64) -> View[B
         list.word_le(raw, ends + slot * 4 - 4)
     }
     let to: u32 = list.word_le(raw, ends + slot * 4)
-    list.slice(raw, k_at + int.widen(from), k_at + int.widen(to))
+    if from > to || int.widen(to) > list.len(raw) - k_at {
+        return Error(MigrationFault)
+    }
+    Ok(list.slice(raw, k_at + int.widen(from), k_at + int.widen(to)))
 }
 
-fn block_of(raw: Bytes, padded: u64, dims: u64, count: u64) -> Block {
+fn block_of(raw: Bytes, padded: u64, dims: u64, count: u64) -> Result[Block, store.Error] {
     let mut b = empty_block(padded)
     let group = group_bytes(count)
     for c in 0u64 .. COLUMNS {
@@ -163,9 +173,9 @@ fn block_of(raw: Bytes, padded: u64, dims: u64, count: u64) -> Block {
         )
     }
     for slot in 0u64 .. count {
-        list.push(mut b.keys, clone(slot_key(raw, padded, dims, count, slot)))
+        list.push(mut b.keys, clone(slot_key(raw, padded, dims, count, slot)?))
     }
-    take b
+    Ok(take b)
 }
 
 // How many blocks lie in the chunk starting at `first_blk` of a cluster with

@@ -1147,7 +1147,7 @@ fn open_chunk[K, V](
         if block_end(tail_raw, 0, v.padded, v.dims, held) != Some(list.len(tail_raw)) {
             return Error(MigrationFault)
         }
-        block = block_of(tail_raw, v.padded, v.dims, held)
+        block = block_of(tail_raw, v.padded, v.dims, held)?
         if !inline_codes(v.dims) {
             let slots = section_slots(v.dims)
             if held % slots != 0 {

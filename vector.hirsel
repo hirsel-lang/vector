@@ -179,7 +179,8 @@ fn finish_ranked[K](take best: TopK[K]) -> List[Hit[K]] {
 }
 
 // Keeps the k best hits in rank order for short scalar scans: score
-// descending, then scan order.
+// descending, then scan order. This path remains separate because the
+// copying-scan charge law makes the extra TopK setup observable.
 fn keep[K](mut best: List[Hit[K]], k: u64, take hit: Hit[K]) {
     let count = list.len(best)
     if count == k && best[count - 1].score >= hit.score {
@@ -209,23 +210,27 @@ pub fn query[K, V](
 ) -> Result[List[Hit[K]], Error] {
     let mut first: List[Hit[K]] = list.new()
     let mut entries = store.entries(tx, v.index, Unbounded, Unbounded) ?=> |e| Store(e)
-    // An index of none, or one whose first code refuses the query, pays for neither the
-    // query's layout nor the visit.
     if k == 0 || !step_sorted(v, mut entries, q, k, filter, mut first)? {
         return Ok(take first)
     }
-    // A scalar scan stays on its cursor to avoid paying twice for setup.
     let width = list.len(q)
     if width < 16 {
         while step_sorted(v, mut entries, q, k, filter, mut first)? forever {}
         return Ok(take first)
     }
-    let mut best: TopK[K] = new_top_k(k)
+    let mut best: TopK[K] = TopK(k: k, seen: 0, hits: list.new(), orders: list.new())
     for take Hit(key: take key, score: score) in take first {
         admit_ranked(mut best, take key, score)
     }
+    let cap = if k > 256 {
+        256
+    } else {
+        k
+    }
+    list.reserve(mut best.hits, cap)
+    list.reserve(mut best.orders, cap)
     let ready = prepare(v.metric, q)
-    let is_l2_aligned = ready.metric == L2 && width <= RUN && width % 32 == 0
+    let l2_direct = v.metric == L2 && width <= RUN && width % 32 == 0
     let mut stepped = true
     let visited = store.visit_i8_entries(
         tx,
@@ -246,7 +251,7 @@ pub fn query[K, V](
                         return Error(Dimensions(width, list.len(raw)))
                     }
                     let floor = top_floor(best)
-                    if is_l2_aligned {
+                    if l2_direct {
                         l2_run(ready.lifted, raw, floor)
                     } else {
                         score_bounded_at(ready, raw, 0, floor)
@@ -259,7 +264,7 @@ pub fn query[K, V](
                     score_prepared_i8(ready, owned)
                 },
             }
-            if list.len(best.hits) < k || total > best.hits[0].score {
+            if list.len(best.hits) < best.k || total > best.hits[0].score {
                 admit_ranked(mut best, take key, total)
             }
             Ok(Continue)
@@ -335,13 +340,36 @@ fn step[K, V](
     filter: Filter,
     mut best: TopK[K],
 ) -> Result[bool, Error] {
+    let width = list.len(q)
     let Some(
         entered,
     ) = (
         store.next_i8_entry(
             mut entries,
             scoped fn(take key: K, code: store.I8Code) -> Result[Option[(K, i64)], Error] {
-                entering(v, q, ready, filter, best, take key, code)
+                if let Only(_) = filter {
+                    if !allows(filter, v.ordinal, key) {
+                        return Ok(None)
+                    }
+                }
+                let total = match code {
+                    Lent(raw) => {
+                        if list.len(raw) != width {
+                            return Error(Dimensions(width, list.len(raw)))
+                        }
+                        score_bounded_at(ready, raw, 0, top_floor(best))
+                    },
+                    Owned(owned) => {
+                        if list.len(owned) != width {
+                            return Error(Dimensions(width, list.len(owned)))
+                        }
+                        score_prepared_i8(ready, owned)
+                    },
+                }
+                if list.len(best.hits) == best.k && total <= best.hits[0].score {
+                    return Ok(None)
+                }
+                Ok(Some((take key, total)))
             },
         )
             ?=> |e| Store(e)
@@ -352,41 +380,4 @@ fn step[K, V](
         admit_ranked(mut best, take key, total)
     }
     Ok(true)
-}
-
-// The row of `key` as a hit, when `filter` allows it and its code would enter the `k` best.
-// Store lends a current-schema code from its page.
-fn entering[K, V](
-    v: Vectors[K, V],
-    q: List[i8],
-    ready: Prepared,
-    filter: Filter,
-    best: TopK[K],
-    take key: K,
-    code: store.I8Code,
-) -> Result[Option[(K, i64)], Error] {
-    if let Only(_) = filter {
-        if !allows(filter, v.ordinal, key) {
-            return Ok(None)
-        }
-    }
-    let width = list.len(q)
-    let total = match code {
-        Lent(raw) => {
-            if list.len(raw) != width {
-                return Error(Dimensions(width, list.len(raw)))
-            }
-            score_bounded_at(ready, raw, 0, top_floor(best))
-        },
-        Owned(owned) => {
-            if list.len(owned) != width {
-                return Error(Dimensions(width, list.len(owned)))
-            }
-            score_prepared_i8(ready, owned)
-        },
-    }
-    if list.len(best.hits) == best.k && total <= best.hits[0].score {
-        return Ok(None)
-    }
-    Ok(Some((take key, total)))
 }

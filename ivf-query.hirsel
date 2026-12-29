@@ -93,7 +93,7 @@ fn sink_cand(mut top: List[Cand], from: u64) {
     }
 }
 
-fn admit(mut best: Best, score: i64, key: Bytes) {
+fn admit_score(mut best: Best, score: i64) {
     if best.r != best.k {
         let held = list.len(best.scores)
         if held < best.r {
@@ -108,6 +108,20 @@ fn admit(mut best: Best, score: i64, key: Bytes) {
             sink_score(mut best.scores, 0)
         }
     }
+}
+
+// A visible score can affect the rerank floor without competing for a
+// result. Only a tie or better can need the key to order the top k.
+fn score_only(mut best: Best, score: i64) -> bool {
+    if list.len(best.top) < best.k || score >= best.top[0].score {
+        return false
+    }
+    admit_score(mut best, score)
+    true
+}
+
+fn admit(mut best: Best, score: i64, key: Bytes) {
+    admit_score(mut best, score)
     let held = list.len(best.top)
     if held < best.k {
         list.push(mut best.top, Cand(key: clone(key), score: score))
@@ -1113,6 +1127,10 @@ fn scan_inline_chunk[K, V](
                     continue
                 }
             }
+            if !has_changed && !check_newer && bar != Some(near) && score_only(mut best, near) {
+                found = true
+                continue
+            }
             let key = slot_key(raw, v.padded, v.dims, count, slot)
             if bar == Some(near) && !enters(best, near, key) {
                 continue
@@ -1165,6 +1183,7 @@ fn score_kept[K, V](
         let lot = view lots[s.lot]
         let block = list.slice(run_at(runs, lot.run)?, lot.from, lot.to)
         let check_newer = !lot.tombstoned && lot.at + 1 < list.len(ids)
+        let section_start = s.part * slots
         for j in s.from .. s.from + s.count {
             let c = view kept[j]
             let bar = bar_of(best)
@@ -1173,15 +1192,19 @@ fn score_kept[K, V](
                     continue
                 }
             }
-            let within = c.slot % slots
+            let within = c.slot - section_start
             if list.len(section) < (within + 1) * v.dims {
                 return Error(Store(MigrationFault))
             }
-            let near = score_prepared(q, code_at(section, within, v.dims))
+            let near = score_prepared_at(q, section, within * v.dims)
             if let Some(worst) = bar {
                 if near < worst {
                     continue
                 }
+            }
+            if !has_changed && !check_newer && bar != Some(near) && score_only(mut best, near) {
+                admitted = true
+                continue
             }
             let key = slot_key(block, v.padded, v.dims, lot.count, c.slot)
             if bar == Some(near) && !enters(best, near, key)
@@ -1767,8 +1790,11 @@ fn search_loaded[K, V](
             next += 1
         }
         let runs = store.fetch_many(tx, v.tables.blocks, keys) ?=> |e| Store(e)
-        let mut sections: List[Section] = list.new()
-        let mut kept: List[Kept] = list.new()
+        let capacity = order.min(hold, list.len(lots) * BATCH)
+        let mut sections: List[
+            Section,
+        ] = list.with_capacity(ceil_div(capacity, BATCH) * ceil_div(BATCH, slots))
+        let mut kept: List[Kept] = list.with_capacity(capacity)
         let mut lot = 0u64
         for i in from .. next {
             let plan = view plans[ranked[i].plan]

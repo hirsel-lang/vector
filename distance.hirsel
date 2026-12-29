@@ -129,8 +129,13 @@ fn score_packet_at(q: Prepared, code: Bytes, base: u64, at: u64) -> i64 {
     }
 }
 
-// `score_bytes_at` of the whole code starting at byte `base` of `code`, by packets.
 fn score_prepared_at(q: Prepared, code: Bytes, base: u64) -> i64 {
+    score_bounded_at(q, code, base, int.I64_MIN)
+}
+
+// Exact for every score at or above floor. A partial negative squared
+// distance already below it can only decrease as more coordinates arrive.
+fn score_bounded_at(q: Prepared, code: Bytes, base: u64, floor: i64) -> i64 {
     let count = list.len(q.codes)
     let whole = count / 32 * 32
     let flip: Simd[u8, 32] = simd.splat(128u8)
@@ -138,70 +143,40 @@ fn score_prepared_at(q: Prepared, code: Bytes, base: u64) -> i64 {
     let mut sum = 0i64
     let mut at = 0u64
     while at < whole {
-        let end = std.order.min(at + RUN, whole)
-        let mut acc0: Simd[i32, 8] = simd.splat(0i32)
-        let mut acc1: Simd[i32, 8] = simd.splat(0i32)
+        let mut end = std.order.min(at + RUN, whole)
         match q.metric {
             L2 => {
-                while at + 128 <= end {
-                    let c0 = (list.lanes(code, base + at) : Simd[u8, 32]) ^ flip
-                    let a0: Simd[u8, 32] = list.lanes(q.lifted, at)
-                    let g0 = simd.saturating_sub(a0, c0) | simd.saturating_sub(c0, a0)
-                    let e0 = (simd.cast(g0) : Simd[i16, 16]) & low
-                    let o0: Simd[i16, 16] = simd.cast((simd.cast(g0) : Simd[u16, 16]) >> 8)
-                    acc0 = simd.wrapping_add(acc0, simd.madd_i16(e0, e0))
-                    acc1 = simd.wrapping_add(acc1, simd.madd_i16(o0, o0))
-
-                    let c1 = (list.lanes(code, base + at + 32) : Simd[u8, 32]) ^ flip
-                    let a1: Simd[u8, 32] = list.lanes(q.lifted, at + 32)
-                    let g1 = simd.saturating_sub(a1, c1) | simd.saturating_sub(c1, a1)
-                    let e1 = (simd.cast(g1) : Simd[i16, 16]) & low
-                    let o1: Simd[i16, 16] = simd.cast((simd.cast(g1) : Simd[u16, 16]) >> 8)
-                    acc0 = simd.wrapping_add(acc0, simd.madd_i16(e1, e1))
-                    acc1 = simd.wrapping_add(acc1, simd.madd_i16(o1, o1))
-
-                    let c2 = (list.lanes(code, base + at + 64) : Simd[u8, 32]) ^ flip
-                    let a2: Simd[u8, 32] = list.lanes(q.lifted, at + 64)
-                    let g2 = simd.saturating_sub(a2, c2) | simd.saturating_sub(c2, a2)
-                    let e2 = (simd.cast(g2) : Simd[i16, 16]) & low
-                    let o2: Simd[i16, 16] = simd.cast((simd.cast(g2) : Simd[u16, 16]) >> 8)
-                    acc0 = simd.wrapping_add(acc0, simd.madd_i16(e2, e2))
-                    acc1 = simd.wrapping_add(acc1, simd.madd_i16(o2, o2))
-
-                    let c3 = (list.lanes(code, base + at + 96) : Simd[u8, 32]) ^ flip
-                    let a3: Simd[u8, 32] = list.lanes(q.lifted, at + 96)
-                    let g3 = simd.saturating_sub(a3, c3) | simd.saturating_sub(c3, a3)
-                    let e3 = (simd.cast(g3) : Simd[i16, 16]) & low
-                    let o3: Simd[i16, 16] = simd.cast((simd.cast(g3) : Simd[u16, 16]) >> 8)
-                    acc0 = simd.wrapping_add(acc0, simd.madd_i16(e3, e3))
-                    acc1 = simd.wrapping_add(acc1, simd.madd_i16(o3, o3))
-
-                    at += 128
+                if at == 0 && whole >= 128 && floor > -(64 * 255 * 255) {
+                    end = 64
                 }
+                let mut evens: Simd[i32, 8] = simd.splat(0i32)
+                let mut odds: Simd[i32, 8] = simd.splat(0i32)
                 while at < end {
                     let c = (list.lanes(code, base + at) : Simd[u8, 32]) ^ flip
                     let a: Simd[u8, 32] = list.lanes(q.lifted, at)
                     let gap = simd.saturating_sub(a, c) | simd.saturating_sub(c, a)
                     let even = (simd.cast(gap) : Simd[i16, 16]) & low
                     let odd: Simd[i16, 16] = simd.cast((simd.cast(gap) : Simd[u16, 16]) >> 8)
-                    acc0 = simd.wrapping_add(acc0, simd.madd_i16(even, even))
-                    acc1 = simd.wrapping_add(acc1, simd.madd_i16(odd, odd))
+                    evens = simd.wrapping_add(evens, simd.madd_i16(even, even))
+                    odds = simd.wrapping_add(odds, simd.madd_i16(odd, odd))
                     at += 32
                 }
-                let acc = simd.wrapping_add(acc0, acc1)
-                let mut lanes: Inline[i32, 8] = [0, 0, 0, 0, 0, 0, 0, 0]
-                inline.set_lanes(mut lanes, 0, acc)
-                let l0: i64 = int.widen(lanes[0])
-                let l1: i64 = int.widen(lanes[1])
-                let l2: i64 = int.widen(lanes[2])
-                let l3: i64 = int.widen(lanes[3])
-                let l4: i64 = int.widen(lanes[4])
-                let l5: i64 = int.widen(lanes[5])
-                let l6: i64 = int.widen(lanes[6])
-                let l7: i64 = int.widen(lanes[7])
-                sum -= l0 + l1 + l2 + l3 + l4 + l5 + l6 + l7
+                // Each half sums at most RUN / 2 squared byte gaps, below 2^32.
+                let pairs: Simd[u64, 4] = simd.cast(simd.wrapping_add(evens, odds))
+                let mut lanes: Inline[u64, 4] = [0; 4]
+                inline.set_lanes(mut lanes, 0, pairs)
+                let halves = int.wrapping_add(
+                    int.wrapping_add(lanes[0], lanes[1]),
+                    int.wrapping_add(lanes[2], lanes[3]),
+                )
+                sum -= int.narrow((halves >> 32) + (halves & 0xffffffff))
+                if sum < floor {
+                    return sum
+                }
             },
             Dot => {
+                let mut acc0: Simd[i32, 8] = simd.splat(0i32)
+                let mut acc1: Simd[i32, 8] = simd.splat(0i32)
                 while at + 128 <= end {
                     let c0 = (list.lanes(code, base + at) : Simd[u8, 32]) ^ flip
                     let e0 = (simd.cast(c0) : Simd[i16, 16]) & low

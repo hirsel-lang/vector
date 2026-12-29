@@ -15,18 +15,26 @@ pkg_v1.Lock(
         )),
         ("hirsel.ai/s3@2", LockRow(
             kind: Published(
-                version: "2.0.7",
-                root: "sha256:46e0c32c85cd8f76ddcbd014c033f8b71a01b6ce65b453576a3bee05d1fa391d",
+                version: "2.1.1",
+                root: "sha256:f82f4ccb2e12a20fdb84fcf08f3cce97eb1c8fcceface05496e4bd7f940c9e1c",
                 source: Via("store@1"),
             ),
-            edges: ["hirsel.ai/aws_sigv4@1", "std@1"],
+            edges: ["hirsel.ai/aws_sigv4@1", "hirsel.ai/xml@2", "std@1"],
         )),
         ("hirsel.ai/vector@1", LockRow(
             kind: Member(
-                version: "1.0.4",
+                version: "1.0.5",
                 dir: ".",
             ),
             edges: ["std@1", "store@1"],
+        )),
+        ("hirsel.ai/xml@2", LockRow(
+            kind: Published(
+                version: "2.1.1",
+                root: "sha256:b85d254ac90d0006f582199ffe0653985f57506b32fa297323debbb162e37c79",
+                source: Via("hirsel.ai/s3@2"),
+            ),
+            edges: [],
         )),
         ("std@1", LockRow(
             kind: Toolchain,

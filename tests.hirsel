@@ -419,6 +419,33 @@ fn wide_extremes(clock: Clock, random: Random, metric: vector.Metric, dims: u64)
     result.unwrap(store.close(take db))
 }
 
+fn prefix_order(clock: Clock, random: Random, dims: u64) waits {
+    let (take opened, points, near) = open_points(clock, random, L2)
+    let mut db = take opened
+    let mut steps: List[Step] = list.new()
+    let mut model: List[Option[List[i8]]] = list.new()
+    for key in 0u64 .. 32 {
+        let mut row = list.filled(dims, -128i8)
+        row[0] = int.narrow(-128i64 + int.narrow(key % 7))
+        row[63] = if key % 3 == 0 {
+            127
+        } else {
+            -128
+        }
+        row[64] = int.narrow(-128i64 + int.narrow(key % 5))
+        row[dims - 1] = int.narrow(-128i64 + int.narrow((31 - key) % 4))
+        list.push(mut steps, Put(key, clone(row)))
+        list.push(mut model, Some(take row))
+    }
+    let q = list.filled(dims, -128i8)
+    let _ = run_query(mut db, points, near, take steps, q, 0)
+    let ranking = model_ranking(L2, model, q)
+    for k in [1u64, 3u64, 11u64, 32u64] {
+        assert(exact(result.unwrap(look_query(db, near, q, k)), ranking, k))
+    }
+    result.unwrap(store.close(take db))
+}
+
 /// bug: arithmetic that is not widened before it subtracts or multiplies
 /// overflows at 127 and -128, a packet sum kept in 32 bits overflows past
 /// 264,192 elements of the greatest gap, a tail shorter than a packet is
@@ -474,6 +501,9 @@ fn extremes(clock: Clock, random: Random) -> Result[(), ()] waits {
     }
     result.unwrap(store.close(take db))
     let metrics: Inline[vector.Metric, 2] = [Dot, L2]
+    for dims in [127u64, 128u64, 143u64, 144u64, 159u64, 384u64] {
+        prefix_order(clock, random, dims)
+    }
     let widths: Inline[u64, 3] = [15, 63, 264255]
     for metric in metrics {
         for dims in widths {

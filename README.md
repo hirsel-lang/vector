@@ -84,60 +84,27 @@ not refuses the query with `Dimensions(query length, code length)`.
 
 ### Cost
 
-A query scans the whole index once and scores every code: `O(n · d)` for
-`n` rows of `d` elements. It keeps the `k` best hits in order, which costs
-`O(n · log k)` comparisons and up to `O(k)` moves per admitted hit. The scan
-records one read span over the whole index, so a transaction that queries
-conflicts with any concurrent write to the table.
+An exact query visits all allowed rows in primary key order. For `n` rows
+of `d` elements it does at most `O(n · d)` scoring work. Binary search
+locates each admitted hit in `O(log k)` comparisons, placing it after ties.
+Insertion can move up to `k` hits. The scan records a read span covering
+the index, so a concurrent write to the table conflicts with the query.
 
-Store lends each current-schema code from the page (`store.next_i8_entry`),
-so a query copies no code. A hit is built only when it would
-enter the top `k`. The index is opened once, at the first row step. Older
-schema rows and malformed rows are decoded as before.
+The first step checks the index before preparing the query. A Tiered
+index or a code shorter than 16 elements stays on the cursor. For wider
+codes on a resident index, Store visits a leaf at a time and the query
+skips the first row it already scored. Store lends current-schema codes
+from the page. Other encodings go through the decoder.
 
-A lent code is scored 16 elements at a time in exact integer arithmetic, and
-the elements past the last whole 16 one at a time, so a score never depends on
-which path computed it. Over 10,000 rows on x86-64 a query runs 6,200
-instructions a row at 128 dimensions and 9,100 at 768 (`hirsel build
---release`). About 5,400 of them are Store's step to the row, whatever its
-length.
+Scoring uses 32-element packets, then a 16-element packet if it fits and
+a scalar tail. For squared distance, each additional coordinate can only
+lower the score. Once the list is full, a partial score below the last
+hit rules out that row. Dot products always use every coordinate.
 
-A snapshot itself is cheap; stepping it a row at a time is not. On one busy
-x86-64 core, opening one and reading a row took 9 µs. Reading 10,000 rows
-without scoring them took 380–1,170 ns a row with one row to a value, and
-13–16 ns with 32 rows to a value, at 128 and at 768 dimensions alike.
-
-Charges against the copying scan of `c1595a59` (its Vector loop over
-`store.next_entry`), by hand from MEM-24 and the MEM-30 reference count, one
-step per call and back edge (`d` is the code length; `u16_at` is 3 steps,
-`entry_at` 10, `read_le` 3). The old Store frame per row is `next_entry`,
-`next_bytes`, `next_page_range`, `cursor_next` (40 with `cursor_row`),
-`logical_key` (6) and `note_index_step` (8): 58. The new one is
-`next_i8_entry`, `step_entry`, `cursor_read` (25), the key closure (8), the
-span (3), `entry_parts` and the visit: 43. Calls both paths make (key and
-primary decode, `row_value`) are left out. The first row is scored one
-element at a time and the query is then laid out once for the rows after it,
-so an empty index or `k == 0` pays nothing for it. The refusal value and its
-order are unchanged in every class.
-
-| Input | Bytes | Reference steps |
-| --- | --- | --- |
-| `Foreign`, `Stale`, `NotReady` or malformed index, any `k` | 0 | 0: the same calls run up to the same readiness check, before `list.len(q)` |
-| `k == 0` on a ready index | − the range open (bound copies and the outer cursor) | − the range open: no cursor is opened |
-| Empty index, `k > 0` | − the outer cursor and its bound copies | − the outer cursor's open and first step |
-| Current-schema row, `Every` or `Only` | − key copy, logical key, value copy, span key copy and its growth, `List[i8]` backing (`d` rounded to 8); the span keys are allocated at their exact size | Store frame 58 → 43 calls (45 when the leaf has a key prefix, + 2 on a leaf's first row), − the list decode's `d` element reads, pushes and back edges; + 9 for the lend check, + 1 top-`k` length read; the first row + `d` byte widenings, a later one at most 13 steps for each 16 elements in place of their 16 back edges and widenings |
-| The query's layout, once, after the first row | + 1 byte an element for `L2`, 2 for `Dot` | + at most 6 for each element, less than the first two rows save |
-| Row outside an `Only` filter | − the same, and no code is touched | − the same, and no code is touched |
-| Code of another length | as its row class | as its row class; the same `Dimensions` value at the same row |
-| Older schema or malformed row | − the cursor copies | Store frame 58 → 43 calls, + the lend check: 2 for a row under 6 bytes, 6 for an older schema, 9 for a bad count; at worst (bad count, key prefix, a leaf's first row) 58 → 56 |
-| Compiler revisions present or absent | 0 | 0: no revision value is read or built |
-
-Building the `Index` handle at declaration takes 5 more reference steps and
-no bytes. The step law `exact_charges` runs the copying scan as a reference
-on an empty index, `k == 0`, current rows, a short code and a backfilling
-index. At the least step limit the reference finishes under, the query must
-return the same value. A query that read `list.len(q)` before readiness, or
-that probed and reopened the index, or built revision values, fails it.
+The `exact_charges` law compares this query with the copying scan from
+`c1595a59` at the least step limit that scan can finish under. Both must
+give the same answer or refusal for an empty index, `k == 0`, current
+rows, a short code and a backfilling index.
 
 ## Form B
 

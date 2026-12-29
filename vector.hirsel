@@ -92,10 +92,13 @@ fn keep[K](mut best: List[Hit[K]], k: u64, take hit: Hit[K]) {
     if count == k && best[count - 1].score >= hit.score {
         return
     }
-    let mut at = count
-    while at > 0 && best[at - 1].score < hit.score {
-        at -= 1
-    }
+    let at = std.list.partition_point(
+        best,
+        hit.score,
+        fn(row: Hit[K], score: i64) -> bool noalloc {
+            row.score >= score
+        },
+    )
     std.list.insert(mut best, at, take hit)
     if list.len(best) > k {
         list.truncate(mut best, k)
@@ -121,12 +124,12 @@ pub fn query[K, V](
     if k == 0 || !step(v, mut entries, q, None, k, filter, mut best)? {
         return Ok(take best)
     }
-    // A code shorter than a packet has nothing to lay out.
-    let prepared = if list.len(q) < 16 {
-        None
-    } else {
-        Some(prepare(v.metric, q))
+    // A scalar scan stays on its cursor to avoid paying twice for setup.
+    if list.len(q) < 16 {
+        while step(v, mut entries, q, None, k, filter, mut best)? forever {}
+        return Ok(take best)
     }
+    let prepared = Some(prepare(v.metric, q))
     let mut stepped = true
     let visited = store.visit_i8_entries(
         tx,
@@ -204,7 +207,14 @@ fn entering[K, V](
                 return Error(Dimensions(width, list.len(raw)))
             }
             match view prepared {
-                Some(ready) => score_prepared_at(ready, raw, 0),
+                Some(ready) => {
+                    let floor = if list.len(best) == k {
+                        best[k - 1].score
+                    } else {
+                        int.I64_MIN
+                    }
+                    score_bounded_at(ready, raw, 0, floor)
+                },
                 None => score_bytes(v.metric, q, raw, 0),
             }
         },

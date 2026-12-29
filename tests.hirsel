@@ -91,7 +91,7 @@ fn look_query(db: store.Db, near: Near, q: List[i8], k: u64) -> Found waits {
         .unwrap(store.look(
         read_handle,
         store.snapshot(db),
-        None,
+        Some(recall_shape().steps),
         (store.copy_env(near), store.copy_env(q), k),
         fn(tx, input) -> Found {
             vector.query(tx, input.0, input.1, input.2, Every)
@@ -667,11 +667,11 @@ fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tier
     let options = store.writer_opening(Directory, 2147483648, overrides)
     let mut disk = result.unwrap(store.open(tasks, directory, clock, random, options))
     let ordinal = code.describe(row_ordinal)
-    let (points, _, take far) = bind_far(mut disk, Migrate, L2, ordinal, recall_shape())
+    let (points, near, take far) = bind_far(mut disk, Migrate, L2, ordinal, recall_shape())
     let (
         take opened,
         memory_points,
-        _,
+        memory_near,
         take memory_far,
     ) = open_far(clock, random, L2, ordinal, recall_shape())
     let mut memory = take opened
@@ -685,6 +685,19 @@ fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tier
     if source_tiered {
         let (_, source_id) = store.table_identity(points)
         result.unwrap(store.set_residency(mut disk, source_id, Tiered(compress: true)))
+        // The flat query steps a Tiered index and visits a Memory one.
+        let catalog = result
+            .unwrap(store.catalog_entries(result.unwrap(store.reader(disk)), store.snapshot(disk)))
+        let Some(flat) = std.list.find(
+            catalog,
+            scoped fn(entry) -> bool {
+                entry.name == "near"
+            },
+        ) else {
+            fail("the flat index is not in the catalog")
+        }
+        result.unwrap(store.set_residency(mut disk, flat.id, Tiered(compress: true)))
+        equal_ivf(look_query(disk, near, q, IVF_K), look_query(memory, memory_near, q, IVF_K))
         // Cold exact scan before the first image.
         equal_ivf(ivf_disk_result(disk, far, q), far_look(memory, memory_far, q, IVF_K, 16))
     }

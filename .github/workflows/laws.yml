@@ -18,8 +18,8 @@ jobs:
   laws:
     uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
     with:
-      seed: bootstrap-e53f1099
-      seed-sha256: 923385bab5cdf76405d241393de6a2aa6586e42a5abf4c587daec54620f95083
+      seed: bootstrap-06efdfa8
+      seed-sha256: 54de663e83a3da9653875764a8c0a6f3f2a17661b27c57430b8de356114b740a
       tests: |
         . --grant Clock --grant Random --grant Tasks --grant Fs
       required: |

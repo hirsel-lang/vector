@@ -52,4 +52,6 @@ jobs:
         hirsel.ai/vector@1/vector/flat_refuses_damaged_slabs
         hirsel.ai/vector@1/vector/ivf_refuses_damaged_blocks
         hirsel.ai/vector@1/vector/packed_offset_bounds
-      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 29}'
+        hirsel.ai/vector@1/vector/packet_scores_match_scalar_at_the_floor
+        hirsel.ai/vector@1/vector/rerank_floor_matches_sorted_scores
+      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 31}'

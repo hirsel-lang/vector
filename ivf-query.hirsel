@@ -217,7 +217,7 @@ fn exact_scan[K, V](
         }
         let raw = exact_code(v, key, value)?
         let total = score_prepared_i8(prepared, raw)
-        if list.len(best.hits) < best.k || total > best.hits[0].score {
+        if total >= best.floor {
             admit_ranked(mut best, take key, total)
         }
     }

@@ -84,37 +84,182 @@ pub fn score(metric: Metric, q: List[i8], code: List[i8]) -> i64 {
     total
 }
 
-// Binary min-heap sink over `hits` (and `orders` on ties) using hole movement.
-fn sink_ranked[K](mut hits: List[Hit[K]], mut orders: List[u64], start: u64, count: u64) {
+// Compact min-heap node for top-k selection: 24 bytes POD, no generic key
+// movement during heap sift or final sort.
+type RankSlot {
+    score: i64,
+    order: u64,
+    slot: u64
+}
+
+// Binary min-heap sink over `heap` (worst score at root, larger order worse on
+// ties) using hole movement and branchless child selection.
+fn sink_ranked(mut heap: List[RankSlot], start: u64, count: u64) noalloc {
+    let item = heap[start]
+    let ps = item.score
+    let po = item.order
     let mut at = start
     let half = count / 2
     while at < half {
         let mut child = at * 2 + 1
-        let mut cs = hits[child].score
-        if child + 1 < count {
-            let rs = hits[child + 1].score
-            if rs < cs || (rs == cs && orders[child + 1] > orders[child]) {
-                child += 1
-                cs = rs
+        let right = child + 1
+        if right < count {
+            let ls = heap[child].score
+            let rs = heap[right].score
+            if rs != ls {
+                let d = int.wrapping_sub(rs, ls)
+                let lt: i64 = ((((rs ^ ls) & (rs ^ d)) ^ d) >> 63) & 1
+                child += int.truncate(lt)
+            } else if heap[right].order > heap[child].order {
+                child = right
             }
         }
-        let ps = hits[at].score
-        if ps < cs || (ps == cs && orders[at] > orders[child]) {
-            return
+        let c = heap[child]
+        if ps < c.score || (ps == c.score && po > c.order) {
+            break
         }
-        list.swap(mut hits, at, child)
-        list.swap(mut orders, at, child)
+        heap[at] = c
         at = child
+    }
+    if at != start {
+        heap[at] = item
+    }
+}
+
+fn radix_pass(
+    src: List[RankSlot],
+    mut dst: List[RankSlot],
+    n: u64,
+    max_u: u64,
+    shift: u64,
+) noalloc {
+    let mut counts: Inline[u64, 256] = [0u64; 256]
+    let mut i = 0u64
+    while i < n {
+        let u: u64 = int.truncate(src[i].score) ^ 9223372036854775808u64
+        let digit = ((max_u - u) >> shift) & 255
+        counts[digit] += 1
+        i += 1
+    }
+    let mut sum = 0u64
+    let mut b = 0u64
+    while b < 256 {
+        let c = counts[b]
+        counts[b] = sum
+        sum += c
+        b += 1
+    }
+    i = 0
+    while i < n {
+        let item = src[i]
+        let u: u64 = int.truncate(item.score) ^ 9223372036854775808u64
+        let digit = ((max_u - u) >> shift) & 255
+        let at = counts[digit]
+        counts[digit] = at + 1
+        dst[at] = item
+        i += 1
+    }
+}
+
+// Sorts `heap` best-first: score descending, then scan order ascending.
+fn sort_ranked(mut heap: List[RankSlot]) {
+    let n = list.len(heap)
+    if n <= 1 {
+        return
+    }
+    if n <= 24 {
+        let mut i = 1u64
+        while i < n {
+            let item = heap[i]
+            let isc = item.score
+            let iord = item.order
+            let mut j = i
+            while j > 0 {
+                let prev = heap[j - 1]
+                if prev.score > isc || (prev.score == isc && prev.order <= iord) {
+                    break
+                }
+                heap[j] = prev
+                j -= 1
+            }
+            if j != i {
+                heap[j] = item
+            }
+            i += 1
+        }
+        return
+    }
+    let first_u: u64 = int.truncate(heap[0].score) ^ 9223372036854775808u64
+    let mut min_u = first_u
+    let mut max_u = first_u
+    let mut i = 1u64
+    while i < n {
+        let u: u64 = int.truncate(heap[i].score) ^ 9223372036854775808u64
+        if u < min_u {
+            min_u = u
+        } else if u > max_u {
+            max_u = u
+        }
+        i += 1
+    }
+    let span = max_u - min_u
+    if span != 0 {
+        let mut buf: List[RankSlot] = list.with_capacity(n)
+        list.fill(mut buf, n, heap[0])
+        let mut shift = 0u64
+        let mut in_buf = false
+        while shift < 64 && (span >> shift) != 0 {
+            if !in_buf {
+                radix_pass(heap, mut buf, n, max_u, shift)
+                in_buf = true
+            } else {
+                radix_pass(buf, mut heap, n, max_u, shift)
+                in_buf = false
+            }
+            shift += 8
+        }
+        if in_buf {
+            i = 0
+            while i < n {
+                heap[i] = buf[i]
+                i += 1
+            }
+        }
+    }
+    // Break equal-score ties by scan order ascending.
+    i = 1
+    while i < n {
+        if heap[i].score == heap[i - 1].score {
+            let start = i - 1
+            let tied = heap[start].score
+            while i < n && heap[i].score == tied {
+                let item = heap[i]
+                let iord = item.order
+                let mut j = i
+                while j > start && heap[j - 1].order > iord {
+                    heap[j] = heap[j - 1]
+                    j -= 1
+                }
+                if j != i {
+                    heap[j] = item
+                }
+                i += 1
+            }
+        } else {
+            i += 1
+        }
     }
 }
 
 // Keeps the k best hits in scan order: root is the worst retained hit once
-// full, so any later row with score <= root.score is rejected in O(1).
+// full, and `floor` caches the least score that can still enter the heap so
+// any later row with score < floor is rejected in O(1).
 type TopK[K] {
     k: u64,
     seen: u64,
-    hits: List[Hit[K]],
-    orders: List[u64]
+    floor: i64,
+    heap: List[RankSlot],
+    keys: List[Option[K]]
 }
 
 fn new_top_k[K](k: u64) -> TopK[K] {
@@ -123,59 +268,64 @@ fn new_top_k[K](k: u64) -> TopK[K] {
     } else {
         k
     }
-    TopK(k: k, seen: 0, hits: list.with_capacity(cap), orders: list.with_capacity(cap))
+    TopK(
+        k: k,
+        seen: 0,
+        floor: int.I64_MIN,
+        heap: list.with_capacity(cap),
+        keys: list.with_capacity(cap),
+    )
 }
 
-fn top_floor[K](best: TopK[K]) -> i64 noalloc {
-    if list.len(best.hits) == best.k {
-        let low = best.hits[0].score
-        if low < int.I64_MAX {
+fn admit_ranked[K](mut best: TopK[K], take key: K, score: i64) {
+    let count = list.len(best.heap)
+    let order = best.seen
+    best.seen += 1
+    if count < best.k {
+        list.push(mut best.heap, RankSlot(score: score, order: order, slot: count))
+        list.push(mut best.keys, Some(take key))
+        if count + 1 == best.k {
+            if best.k > 1 {
+                let mut root = best.k / 2
+                while root != 0 {
+                    root -= 1
+                    sink_ranked(mut best.heap, root, best.k)
+                }
+            }
+            let low = best.heap[0].score
+            best.floor = if low < int.I64_MAX {
+                low + 1
+            } else {
+                low
+            }
+        }
+    } else if score > best.heap[0].score {
+        let slot = best.heap[0].slot
+        best.keys[slot] = Some(take key)
+        best.heap[0] = RankSlot(score: score, order: order, slot: slot)
+        if best.k > 1 {
+            sink_ranked(mut best.heap, 0, best.k)
+        }
+        let low = best.heap[0].score
+        best.floor = if low < int.I64_MAX {
             low + 1
         } else {
             low
         }
-    } else {
-        int.I64_MIN
-    }
-}
-
-fn admit_ranked[K](mut best: TopK[K], take key: K, score: i64) {
-    let count = list.len(best.hits)
-    let order = best.seen
-    best.seen += 1
-    if count < best.k {
-        list.push(mut best.hits, Hit(key: take key, score: score))
-        list.push(mut best.orders, order)
-        if count + 1 == best.k {
-            for i in 0u64 .. best.k / 2 {
-                sink_ranked(mut best.hits, mut best.orders, best.k / 2 - 1 - i, best.k)
-            }
-        }
-    } else if score > best.hits[0].score {
-        best.hits[0] = Hit(key: take key, score: score)
-        best.orders[0] = order
-        sink_ranked(mut best.hits, mut best.orders, 0, best.k)
     }
 }
 
 fn finish_ranked[K](take best: TopK[K]) -> List[Hit[K]] {
-    let TopK(k: k, hits: mut hits, orders: mut orders, ..) = take best
-    let n = list.len(hits)
-    if n > 1 {
-        if n < k {
-            for i in 0u64 .. n / 2 {
-                sink_ranked(mut hits, mut orders, n / 2 - 1 - i, n)
-            }
-        }
-        let mut end = n
-        while end > 1 {
-            end -= 1
-            list.swap(mut hits, 0, end)
-            list.swap(mut orders, 0, end)
-            sink_ranked(mut hits, mut orders, 0, end)
+    let TopK(heap: mut heap, keys: mut keys, ..) = take best
+    let n = list.len(heap)
+    sort_ranked(mut heap)
+    let mut out: List[Hit[K]] = list.with_capacity(n)
+    for item in heap {
+        if let Some(take key) = replace(mut keys[item.slot], None) {
+            list.push(mut out, Hit(key: take key, score: item.score))
         }
     }
-    take hits
+    take out
 }
 
 // Keeps the k best hits in rank order for short scalar scans: score
@@ -218,24 +368,17 @@ pub fn query[K, V](
         while step_sorted(v, mut entries, q, k, filter, mut first)? forever {}
         return Ok(take first)
     }
-    let mut best: TopK[K] = TopK(k: k, seen: 0, hits: list.new(), orders: list.new())
+    let mut best: TopK[K] = new_top_k(k)
     for take Hit(key: take key, score: score) in take first {
         admit_ranked(mut best, take key, score)
     }
-    let cap = if k > 256 {
-        256
-    } else {
-        k
-    }
-    list.reserve(mut best.hits, cap)
-    list.reserve(mut best.orders, cap)
     let ready = prepare(v.metric, q)
     let l2_direct = v.metric == L2 && width <= RUN && width % 32 == 0
     let mut stepped = true
     let visited = store.visit_i8_entries(
         tx,
         v.index,
-        scoped fn(take key: K, code: store.I8Code) -> Result[store.Visit, Error] {
+        scoped fn(take key: K, code: store.I8Code) -> Result[store.Visit, u64] {
             if stepped {
                 stepped = false
                 return Ok(Continue)
@@ -245,12 +388,12 @@ pub fn query[K, V](
                     return Ok(Continue)
                 }
             }
+            let floor = best.floor
             let total = match code {
                 Lent(raw) => {
                     if list.len(raw) != width {
-                        return Error(Dimensions(width, list.len(raw)))
+                        return Error(list.len(raw))
                     }
-                    let floor = top_floor(best)
                     if l2_direct {
                         l2_run(ready.lifted, raw, floor)
                     } else {
@@ -259,12 +402,12 @@ pub fn query[K, V](
                 },
                 Owned(owned) => {
                     if list.len(owned) != width {
-                        return Error(Dimensions(width, list.len(owned)))
+                        return Error(list.len(owned))
                     }
                     score_prepared_i8(ready, owned)
                 },
             }
-            if list.len(best.hits) < best.k || total > best.hits[0].score {
+            if total >= floor {
                 admit_ranked(mut best, take key, total)
             }
             Ok(Continue)
@@ -275,7 +418,10 @@ pub fn query[K, V](
         while step(v, mut entries, q, ready, filter, mut best)? forever {}
         return Ok(finish_ranked(take best))
     }
-    (visited ?=> |e| Store(e))?
+    let inner = visited ?=> |e| Store(e)
+    if let Error(actual) = inner {
+        return Error(Dimensions(width, actual))
+    }
     Ok(finish_ranked(take best))
 }
 
@@ -352,12 +498,13 @@ fn step[K, V](
                         return Ok(None)
                     }
                 }
+                let floor = best.floor
                 let total = match code {
                     Lent(raw) => {
                         if list.len(raw) != width {
                             return Error(Dimensions(width, list.len(raw)))
                         }
-                        score_bounded_at(ready, raw, 0, top_floor(best))
+                        score_bounded_at(ready, raw, 0, floor)
                     },
                     Owned(owned) => {
                         if list.len(owned) != width {
@@ -366,7 +513,7 @@ fn step[K, V](
                         score_prepared_i8(ready, owned)
                     },
                 }
-                if list.len(best.hits) == best.k && total <= best.hits[0].score {
+                if total < floor {
                     return Ok(None)
                 }
                 Ok(Some((take key, total)))

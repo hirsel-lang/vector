@@ -126,128 +126,27 @@ fn sink_ranked(mut heap: List[RankSlot], start: u64, count: u64) noalloc {
     }
 }
 
-fn radix_pass(
-    src: List[RankSlot],
-    mut dst: List[RankSlot],
-    n: u64,
-    max_u: u64,
-    shift: u64,
-) noalloc {
-    let mut counts: Inline[u64, 256] = [0u64; 256]
-    let mut i = 0u64
-    while i < n {
-        let u: u64 = int.truncate(src[i].score) ^ 9223372036854775808u64
-        let digit = ((max_u - u) >> shift) & 255
-        counts[digit] += 1
-        i += 1
-    }
-    let mut sum = 0u64
-    let mut b = 0u64
-    while b < 256 {
-        let c = counts[b]
-        counts[b] = sum
-        sum += c
-        b += 1
-    }
-    i = 0
-    while i < n {
-        let item = src[i]
-        let u: u64 = int.truncate(item.score) ^ 9223372036854775808u64
-        let digit = ((max_u - u) >> shift) & 255
-        let at = counts[digit]
-        counts[digit] = at + 1
-        dst[at] = item
-        i += 1
-    }
-}
-
 // Sorts `heap` best-first: score descending, then scan order ascending.
-fn sort_ranked(mut heap: List[RankSlot]) {
+// `heapified` is true when `heap` is already a valid min-heap (worst at root).
+fn sort_ranked(mut heap: List[RankSlot], heapified: bool) noalloc {
     let n = list.len(heap)
     if n <= 1 {
         return
     }
-    if n <= 24 {
-        let mut i = 1u64
-        while i < n {
-            let item = heap[i]
-            let isc = item.score
-            let iord = item.order
-            let mut j = i
-            while j > 0 {
-                let prev = heap[j - 1]
-                if prev.score > isc || (prev.score == isc && prev.order <= iord) {
-                    break
-                }
-                heap[j] = prev
-                j -= 1
-            }
-            if j != i {
-                heap[j] = item
-            }
-            i += 1
-        }
-        return
-    }
-    let first_u: u64 = int.truncate(heap[0].score) ^ 9223372036854775808u64
-    let mut min_u = first_u
-    let mut max_u = first_u
-    let mut i = 1u64
-    while i < n {
-        let u: u64 = int.truncate(heap[i].score) ^ 9223372036854775808u64
-        if u < min_u {
-            min_u = u
-        } else if u > max_u {
-            max_u = u
-        }
-        i += 1
-    }
-    let span = max_u - min_u
-    if span != 0 {
-        let mut buf: List[RankSlot] = list.with_capacity(n)
-        list.fill(mut buf, n, heap[0])
-        let mut shift = 0u64
-        let mut in_buf = false
-        while shift < 64 && (span >> shift) != 0 {
-            if !in_buf {
-                radix_pass(heap, mut buf, n, max_u, shift)
-                in_buf = true
-            } else {
-                radix_pass(buf, mut heap, n, max_u, shift)
-                in_buf = false
-            }
-            shift += 8
-        }
-        if in_buf {
-            i = 0
-            while i < n {
-                heap[i] = buf[i]
-                i += 1
-            }
+    if !heapified {
+        let mut root = n / 2
+        while root != 0 {
+            root -= 1
+            sink_ranked(mut heap, root, n)
         }
     }
-    // Break equal-score ties by scan order ascending.
-    i = 1
-    while i < n {
-        if heap[i].score == heap[i - 1].score {
-            let start = i - 1
-            let tied = heap[start].score
-            while i < n && heap[i].score == tied {
-                let item = heap[i]
-                let iord = item.order
-                let mut j = i
-                while j > start && heap[j - 1].order > iord {
-                    heap[j] = heap[j - 1]
-                    j -= 1
-                }
-                if j != i {
-                    heap[j] = item
-                }
-                i += 1
-            }
-        } else {
-            i += 1
-        }
+    let mut end = n
+    while end > 1 {
+        end -= 1
+        let worst = heap[0]
+        heap[0] = heap[end]
+        heap[end] = worst
+        sink_ranked(mut heap, 0, end)
     }
 }
 
@@ -316,9 +215,9 @@ fn admit_ranked[K](mut best: TopK[K], take key: K, score: i64) {
 }
 
 fn finish_ranked[K](take best: TopK[K]) -> List[Hit[K]] {
-    let TopK(heap: mut heap, keys: mut keys, ..) = take best
+    let TopK(k: k, heap: mut heap, keys: mut keys, ..) = take best
     let n = list.len(heap)
-    sort_ranked(mut heap)
+    sort_ranked(mut heap, n == k)
     let mut out: List[Hit[K]] = list.with_capacity(n)
     for item in heap {
         if let Some(take key) = replace(mut keys[item.slot], None) {

@@ -21,12 +21,12 @@ pub type Filter = Every | Only(std.bitset.BitSet)
 pub opaque type Vectors[K, V]: shareable + send {
     index: store.Index[(), K, V, List[i8]],
     metric: Metric,
-    ordinal: StaticFn[fn(K) -> u64]
+    ordinal: StaticFn[fn(K) -> u64 nowait]
 }
 
 // Whether the row at `key` is in the filter. Every query applies it before
 // it checks or scores the row's code.
-fn allows[K](filter: Filter, ordinal: StaticFn[fn(K) -> u64], key: K) -> bool {
+fn allows[K](filter: Filter, ordinal: StaticFn[fn(K) -> u64 nowait], key: K) -> bool {
     match filter {
         Every => true,
         Only(bits) => {
@@ -49,10 +49,10 @@ pub fn declare[K, V](
     mut t: store.TableDecl[K, V],
     name: String,
     metric: Metric,
-    extract: StaticFn[fn(K, V) -> Result[List[i8], Capacity]],
-    ordinal: StaticFn[fn(K) -> u64],
+    extract: StaticFn[fn(K, V) -> Result[List[i8], Capacity] nowait],
+    ordinal: StaticFn[fn(K) -> u64 nowait],
 ) -> Result[Vectors[K, V], store.Error] {
-    let keys: StaticFn[fn(K, V) -> Result[List[()], Capacity]] = code.describe(every_row)
+    let keys: StaticFn[fn(K, V) -> Result[List[()], Capacity] nowait] = code.describe(every_row)
     let codes: std.codec.Codec[List[i8]] = std.codec.of_list()
     let index = store.covering(mut d, mut t, name, Many, keys, std.codec.key_of(), extract, codes)?
     Ok(Vectors(index: take index, metric: metric, ordinal: ordinal))

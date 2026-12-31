@@ -1,6 +1,6 @@
 // The saved successor is itself an input key. Replaying this full page
 // returns the same successor and leaves exactly one vector in the block.
-pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), store.Error] waits {
+pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), store.Error] {
     let Committed(
         _,
     ) = store.run(
@@ -84,7 +84,7 @@ pub fn check_ivf_merge_page[K, V](mut db: store.Db, v: Ivf[K, V]) -> Result[(), 
 
 // The largest fill of any cluster of the published generations, and the
 // rows they index.
-pub fn ivf_fill_bound[K, V](db: store.Db, v: Ivf[K, V]) -> Result[(u64, u64), store.Error] waits {
+pub fn ivf_fill_bound[K, V](db: store.Db, v: Ivf[K, V]) -> Result[(u64, u64), store.Error] {
     let reader = store.reader(db)?
     let looked = store.look(
         reader,
@@ -121,7 +121,7 @@ pub fn ivf_fill_bound[K, V](db: store.Db, v: Ivf[K, V]) -> Result[(u64, u64), st
 pub fn ivf_lineage_audit[K, V](
     db: store.Db,
     v: Ivf[K, V],
-) -> Result[(List[(u32, u64)], List[(u32, u64)], List[u32]), store.Error] waits {
+) -> Result[(List[(u32, u64)], List[(u32, u64)], List[u32]), store.Error] {
     let reader = store.reader(db)?
     let looked = store.look(
         reader,
@@ -655,7 +655,7 @@ fn is_refused(e: Option[Error]) -> bool {
     }
 }
 
-fn put_damaged[K](mut db: store.Db, f: Flat[K], raw: Bytes) waits {
+fn put_damaged[K](mut db: store.Db, f: Flat[K], raw: Bytes) {
     let done = result
         .unwrap(store.run(
         mut db,
@@ -674,7 +674,7 @@ fn put_damaged[K](mut db: store.Db, f: Flat[K], raw: Bytes) waits {
 // refused by every operation that follows it, and so is a slab of another
 // width. Key 7 is at slab 0, slot 1.
 @test
-fn flat_refuses_damaged_slabs(clock: Clock, random: Random) -> Result[(), store.Error] waits {
+fn flat_refuses_damaged_slabs(clock: Clock, random: Random) -> Result[(), store.Error] {
     let mut db = store.memory(
         clock,
         random,
@@ -766,7 +766,7 @@ fn damaged_ordinal(k: u64) -> u64 {
 // A block whose key ends run backwards or past its keys, and one that holds
 // another number of rows than its fills say, is refused where a query reads it.
 @test
-fn ivf_refuses_damaged_blocks(clock: Clock, random: Random) -> Result[(), store.Error] waits {
+fn ivf_refuses_damaged_blocks(clock: Clock, random: Random) -> Result[(), store.Error] {
     for dims in [16u64, 1024u64] {
         let mut db = store.memory(
             clock,
@@ -928,7 +928,7 @@ fn ivf_refuses_damaged_blocks(clock: Clock, random: Random) -> Result[(), store.
 // 3. `derive_lineage(..., same_lineage: true)` matches `same_lineage: false`
 //    byte-for-byte on both balanced (returns `None`) and skewed/bloated inputs.
 @test
-fn ivf_merge_reuse_matches_reencode(clock: Clock, random: Random) -> Result[(), store.Error] waits {
+fn ivf_merge_reuse_matches_reencode(clock: Clock, random: Random) -> Result[(), store.Error] {
     // Part 1: Direct `copy_slot` bit-exact parity across partial and full blocks.
     for dims in [16u64, 384u64] {
         let padded = padded_dims(dims)

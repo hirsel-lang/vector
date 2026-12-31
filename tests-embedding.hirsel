@@ -5,7 +5,7 @@ type Source: codec + send {
 
 type Sources = store.Table[u64, Source]
 
-fn bind_sources(mut db: store.Db, mode: store.Mode) -> Sources waits {
+fn bind_sources(mut db: store.Db, mode: store.Mode) -> Sources {
     let mut d = match mode {
         Migrate => result.unwrap(store.declare_migrate(mut db)),
         store.Open | Follower => result.unwrap(store.declare(db, mode)),
@@ -73,7 +73,7 @@ fn visible(
 /// bug: delayed embeddings overwrite newer rows or survive a restart and rank against a different space.
 /// oracle: dot with (1,0) gives the first coordinate of each permitted current row.
 @test
-fn visible_embeddings(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn visible_embeddings(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] {
     let mut name = string.with_capacity(64)
     string.push(mut name, "sources-")
     let dir = result.unwrap(host.mkdtemp(d, mut name))

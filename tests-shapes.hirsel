@@ -58,7 +58,7 @@ fn hits_found(
     found
 }
 
-fn shape_recall(clock: Clock, random: Random, metric: vector.Metric, case: Case) waits {
+fn shape_recall(clock: Clock, random: Random, metric: vector.Metric, case: Case) {
     let what = "\(case.rows) rows of \(case.dims), \(case.probes) of \(case.clusters) clusters"
     let shape = vector.Shape(dims: case.dims, clusters: case.clusters, steps: 1099511627776u64)
     let (
@@ -102,7 +102,7 @@ fn shape_recall(clock: Clock, random: Random, metric: vector.Metric, case: Case)
 /// a partly filled block, loses neighbours that one shape never shows.
 /// oracle: brute-force ranking over the model, which the exact scan must equal.
 @test
-fn ivf_shapes(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn ivf_shapes(clock: Clock, random: Random) -> Result[(), ()] {
     let cases: List[
         Case,
     ] = [
@@ -156,7 +156,7 @@ fn plain_points(mut d: store.Declare) -> Result[Points, store.Error] {
     store.finish(mut d, take decl)
 }
 
-fn new_layout(mut db: store.Db, mode: store.Mode) -> Result[(), vector.Error] waits {
+fn new_layout(mut db: store.Db, mode: store.Mode) -> Result[(), vector.Error] {
     let mut d = store.declare(db, mode) ?=> |e| Store(e)
     let points = plain_points(mut d) ?=> |e| Store(e)
     let _ = vector.declare_ivf(
@@ -177,14 +177,14 @@ fn new_layout(mut db: store.Db, mode: store.Mode) -> Result[(), vector.Error] wa
 /// rows.
 /// oracle: the two errors Stores written by those releases gave.
 @test
-fn ivf_old_layout(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn ivf_old_layout(clock: Clock, random: Random) -> Result[(), ()] {
     refuses_layout(clock, random, 3)
     refuses_layout(clock, random, 5)
     refuses_layout(clock, random, 6)
     Ok(())
 }
 
-fn refuses_layout(clock: Clock, random: Random, layout: u32) waits {
+fn refuses_layout(clock: Clock, random: Random, layout: u32) {
     let mut db = result
         .unwrap(store.memory(
         clock,
@@ -363,7 +363,7 @@ fn refuses_layout(clock: Clock, random: Random, layout: u32) waits {
 /// too few hits.
 /// oracle: brute-force ranking, where equal scores rank by key.
 @test
-fn ivf_equal_rows(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn ivf_equal_rows(clock: Clock, random: Random) -> Result[(), ()] {
     let shape = vector.Shape(dims: 4, clusters: 8, steps: 1099511627776u64)
     let zero = four(0, 0, 0, 0)
     let one = four(3, -5, 127, -128)
@@ -428,7 +428,7 @@ type CutDisk: send {
     ops: Latest[std.sim.fs.GateCounts],
 }
 
-fn serve_cut_disk(take job: CutDisk) -> std.sim.fs.Fs waits {
+fn serve_cut_disk(take job: CutDisk) -> std.sim.fs.Fs {
     let CutDisk(
         image: take saved,
         port: take port,
@@ -461,7 +461,7 @@ fn cut_options() -> store.Opening {
     store.writer_opening(Directory, 2147483648, store.default_settings())
 }
 
-fn cut_answers(db: store.Db, near: Near, far: Far, model: Model, what: String) waits {
+fn cut_answers(db: store.Db, near: Near, far: Far, model: Model, what: String) {
     for i in 0u64 .. 4 {
         let q = shape_code(i, 0x9e3779b9u64 * (i + 1), 8)
         let ranking = model_ranking(L2, model, q)
@@ -478,7 +478,7 @@ fn put_durably(
     mut db: store.Db,
     points: Points,
     take steps: List[Step],
-) -> Result[(), store.Error] waits {
+) -> Result[(), store.Error] {
     let ran = store.run(
         mut db,
         None,
@@ -503,7 +503,7 @@ fn put_durably(
 
 // Builds and rebuilds the index, stopping the disk before its write or
 // barrier number `stop`. Returns whether the build got that far.
-fn cut_once(clock: Clock, random: Random, tasks: Tasks, stop: u64, seed: u64) -> bool waits {
+fn cut_once(clock: Clock, random: Random, tasks: Tasks, stop: u64, seed: u64) -> bool {
     let what = "power cut before write \(stop), plan \(seed)"
     let (directory, port) = provide.dir(bytes 262144)
     let (
@@ -645,7 +645,7 @@ fn cut_once(clock: Clock, random: Random, tasks: Tasks, stop: u64, seed: u64) ->
 /// oracle: brute force over the committed rows, for the exact scan and for the
 /// index over every cluster, on reopening and after the build finishes.
 @test
-fn ivf_power_cut(clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn ivf_power_cut(clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] {
     let mut stop = 0u64
     while cut_once(clock, random, tasks, stop, stop + 1) {
         stop += 1
@@ -749,7 +749,7 @@ fn quality(mut total: Quality, expected: List[u64], hits: List[vector.Hit[u64]])
 /// oracle: full f64 sort and exhaustive i8 scan. Binary relevance is membership
 /// in each oracle's top ten, key ascending on ties. Both floors are 0.95.
 @test
-fn quantized_quality(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn quantized_quality(clock: Clock, random: Random) -> Result[(), ()] {
     let (
         take opened,
         points,

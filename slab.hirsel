@@ -24,7 +24,7 @@ pub opaque type Flat[K]: shareable + send {
     metric: Metric,
     dims: u64,
     cap: u64,
-    ordinal: StaticFn[fn(K) -> u64]
+    ordinal: StaticFn[fn(K) -> u64 nowait]
 }
 
 // Declares a block-packed Form A index using the key type's default key codec.
@@ -33,7 +33,7 @@ pub fn declare_flat[K: key](
     name: String,
     dims: u64,
     metric: Metric,
-    ordinal: StaticFn[fn(K) -> u64],
+    ordinal: StaticFn[fn(K) -> u64 nowait],
 ) -> Result[Flat[K], Error] {
     declare_flat_with(mut d, name, std.codec.key_of(), dims, metric, ordinal)
 }
@@ -45,7 +45,7 @@ pub fn declare_flat_with[K](
     take key: std.codec.Key[K],
     dims: u64,
     metric: Metric,
-    ordinal: StaticFn[fn(K) -> u64],
+    ordinal: StaticFn[fn(K) -> u64 nowait],
 ) -> Result[Flat[K], Error] {
     if dims == 0 || dims > 4194304 {
         return Error(Shape(Shape(dims: dims, clusters: 1, steps: 0)))

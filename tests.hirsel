@@ -24,7 +24,7 @@ fn open_points(
     clock: Clock,
     random: Random,
     metric: vector.Metric,
-) -> (store.Db, Points, Near) waits {
+) -> (store.Db, Points, Near) {
     let mut db = result
         .unwrap(store.memory(
         clock,
@@ -58,7 +58,7 @@ fn run_query(
     take steps: List[Step],
     q: List[i8],
     k: u64,
-) -> Found waits {
+) -> Found {
     let ran = result
         .unwrap(store.run(
         mut db,
@@ -85,7 +85,7 @@ fn run_query(
     }
 }
 
-fn look_query(db: store.Db, near: Near, q: List[i8], k: u64) -> Found waits {
+fn look_query(db: store.Db, near: Near, q: List[i8], k: u64) -> Found {
     let read_handle = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -202,7 +202,7 @@ type Tally {
 // and queries, inside that transaction or through a look after it commits.
 // Some rounds rebuild the index or step its build: until the build ends a
 // query may answer NotReady, and any answer it gives is exact.
-fn history(clock: Clock, random: Random, metric: vector.Metric, seed: u64, mut tally: Tally) waits {
+fn history(clock: Clock, random: Random, metric: vector.Metric, seed: u64, mut tally: Tally) {
     let (take opened, points, near) = open_points(clock, random, metric)
     let mut db = take opened
     let mut model: List[Option[List[i8]]] = list.new()
@@ -342,7 +342,7 @@ fn history(clock: Clock, random: Random, metric: vector.Metric, seed: u64, mut t
 /// from the model's brute-force scan.
 /// oracle: brute-force scoring over the test's model rows, with ties broken in key order.
 @test
-fn exact_top_k(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn exact_top_k(clock: Clock, random: Random) -> Result[(), ()] {
     let mut tally = Tally(straddles: 0, not_ready: 0, queries: 0)
     let metrics: Inline[vector.Metric, 2] = [Dot, L2]
     for metric in metrics {
@@ -397,7 +397,7 @@ fn wide_code(dims: u64, shape: u64) -> List[i8] {
 }
 
 // Every query shape over every row shape, against the model's ranking.
-fn wide_extremes(clock: Clock, random: Random, metric: vector.Metric, dims: u64) waits {
+fn wide_extremes(clock: Clock, random: Random, metric: vector.Metric, dims: u64) {
     let (take opened, points, near) = open_points(clock, random, metric)
     let mut db = take opened
     let mut model: List[Option[List[i8]]] = list.new()
@@ -419,7 +419,7 @@ fn wide_extremes(clock: Clock, random: Random, metric: vector.Metric, dims: u64)
     result.unwrap(store.close(take db))
 }
 
-fn prefix_order(clock: Clock, random: Random, dims: u64) waits {
+fn prefix_order(clock: Clock, random: Random, dims: u64) {
     let (take opened, points, near) = open_points(clock, random, L2)
     let mut db = take opened
     let mut steps: List[Step] = list.new()
@@ -452,7 +452,7 @@ fn prefix_order(clock: Clock, random: Random, dims: u64) waits {
 /// dropped, and a code of another length is scored.
 /// oracle: widened integer arithmetic over the hand-chosen i8 extremes and mismatched lengths.
 @test
-fn extremes(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn extremes(clock: Clock, random: Random) -> Result[(), ()] {
     let mut steps: List[Step] = list.new()
     list.push(mut steps, Put(1, four(127, 127, 127, 127)))
     list.push(mut steps, Put(2, four(-128, -128, -128, -128)))
@@ -535,9 +535,9 @@ fn open_far(
     clock: Clock,
     random: Random,
     metric: vector.Metric,
-    ordinal: StaticFn[fn(u64) -> u64],
+    ordinal: StaticFn[fn(u64) -> u64 nowait],
     shape: vector.Shape,
-) -> (store.Db, Points, Near, Far) waits {
+) -> (store.Db, Points, Near, Far) {
     let mut db = result
         .unwrap(store.memory(
         clock,
@@ -552,9 +552,9 @@ fn bind_far(
     mut db: store.Db,
     mode: store.Mode,
     metric: vector.Metric,
-    ordinal: StaticFn[fn(u64) -> u64],
+    ordinal: StaticFn[fn(u64) -> u64 nowait],
     shape: vector.Shape,
-) -> (Points, Near, Far) waits {
+) -> (Points, Near, Far) {
     bind_code(mut db, mode, metric, code.describe(row_code), ordinal, shape)
 }
 
@@ -562,10 +562,10 @@ fn bind_code(
     mut db: store.Db,
     mode: store.Mode,
     metric: vector.Metric,
-    extract: StaticFn[fn(u64, List[i8]) -> Result[List[i8], Capacity]],
-    ordinal: StaticFn[fn(u64) -> u64],
+    extract: StaticFn[fn(u64, List[i8]) -> Result[List[i8], Capacity] nowait],
+    ordinal: StaticFn[fn(u64) -> u64 nowait],
     shape: vector.Shape,
-) -> (Points, Near, Far) waits {
+) -> (Points, Near, Far) {
     let mut d = match mode {
         Migrate => result.unwrap(store.declare_migrate(mut db)),
         store.Open | Follower => result.unwrap(store.declare(db, mode)),
@@ -592,7 +592,7 @@ fn far_run(
     take steps: List[Step],
     q: List[i8],
     k: u64,
-) -> Found waits {
+) -> Found {
     let ran = result
         .unwrap(store.run(
         mut db,
@@ -619,7 +619,7 @@ fn far_run(
     }
 }
 
-fn far_look(db: store.Db, far: Far, q: List[i8], k: u64, probes: u32) -> Found waits {
+fn far_look(db: store.Db, far: Far, q: List[i8], k: u64, probes: u32) -> Found {
     let read_handle = result.unwrap(store.reader(db))
     far_read(read_handle, store.snapshot(db), None, far, q, k, probes)
 }
@@ -632,7 +632,7 @@ fn far_read(
     q: List[i8],
     k: u64,
     probes: u32,
-) -> Found waits {
+) -> Found {
     let looked = result
         .unwrap(store.look(
         reader,
@@ -652,7 +652,7 @@ fn far_read(
 }
 
 // The exact query over the index.
-fn far_exact(db: store.Db, far: Far, q: List[i8], k: u64) -> Found waits {
+fn far_exact(db: store.Db, far: Far, q: List[i8], k: u64) -> Found {
     let looked = result
         .unwrap(store.look(
         result.unwrap(store.reader(db)),
@@ -671,7 +671,7 @@ fn far_exact(db: store.Db, far: Far, q: List[i8], k: u64) -> Found waits {
     }
 }
 
-fn ivf_disk_result(db: store.Db, far: Far, q: List[i8]) -> Found waits {
+fn ivf_disk_result(db: store.Db, far: Far, q: List[i8]) -> Found {
     let reader = result.unwrap(store.reader(db))
     far_read(reader, store.snapshot(db), Some(recall_shape().steps), far, q, IVF_K, 16)
 }
@@ -688,7 +688,7 @@ fn equal_ivf(disk: Found, memory: Found) {
     }
 }
 
-fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tiered: bool) waits {
+fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tiered: bool) {
     let mut name = string.with_capacity(64)
     string.push(mut name, "ivf-residency-")
     let directory = result.unwrap(host.mkdtemp(d, mut name))
@@ -787,7 +787,7 @@ fn ivf_residency(d: Dir, clock: Clock, random: Random, tasks: Tasks, source_tier
 /// bug: read_tail refuses a Tiered source before the exact scan or the published-image query can run.
 /// oracle: the same IVF queries on a Memory twin, with identical committed and staged edits.
 @test
-fn ivf_tiered_source(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn ivf_tiered_source(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] {
     ivf_residency(d, clock, random, tasks, true)
     Ok(())
 }
@@ -803,7 +803,7 @@ fn high_dim_vec(dims: u64, seed: u64) -> List[i8] {
     take out
 }
 
-fn ivf_residency_high_dim(d: Dir, clock: Clock, random: Random, tasks: Tasks) waits {
+fn ivf_residency_high_dim(d: Dir, clock: Clock, random: Random, tasks: Tasks) {
     let mut name = string.with_capacity(64)
     string.push(mut name, "ivf-residency-hd-")
     let directory = result.unwrap(host.mkdtemp(d, mut name))
@@ -859,7 +859,7 @@ fn ivf_residency_high_dim(d: Dir, clock: Clock, random: Random, tasks: Tasks) wa
 /// bug: an IVF query can use the source residency for its block reads and skip the block pager.
 /// oracle: published-image hits and exact scores from the same IVF query on a Memory twin.
 @test
-fn ivf_tiered_blocks(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn ivf_tiered_blocks(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] {
     ivf_residency(d, clock, random, tasks, false)
     ivf_residency_high_dim(d, clock, random, tasks)
     Ok(())
@@ -867,7 +867,7 @@ fn ivf_tiered_blocks(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Resu
 
 // Tends the store until its debt is idle, and counts the merges the IVF
 // projector made.
-fn settle(mut db: store.Db, far: Far) -> u64 waits {
+fn settle(mut db: store.Db, far: Far) -> u64 {
     let mut merged = 0u64
     for _ in 0u64 .. 4096 {
         let Ok(
@@ -911,7 +911,7 @@ fn near_centre(c: u64, seed: u64) -> List[i8] {
     take out
 }
 
-fn write_rows(mut db: store.Db, points: Points, far: Far, take steps: List[Step]) waits {
+fn write_rows(mut db: store.Db, points: Points, far: Far, take steps: List[Step]) {
     let q: List[i8] = list.new()
     let _ = far_run(mut db, points, far, take steps, q, 0)
 }
@@ -944,7 +944,7 @@ fn far_state(
     metric: vector.Metric,
     model: Model,
     whole: bool,
-) -> u64 waits {
+) -> u64 {
     let mut found = 0u64
     for i in 0u64 .. IVF_QUERIES {
         let q = far_query(i)
@@ -1017,7 +1017,7 @@ fn recall_line(found: u64) {
     }
 }
 
-fn ordered_import(clock: Clock, random: Random) waits {
+fn ordered_import(clock: Clock, random: Random) {
     let shape = vector.Shape(dims: 4, clusters: 2, steps: 1099511627776u64)
     let (
         take opened,
@@ -1059,7 +1059,7 @@ fn ordered_import(clock: Clock, random: Random) waits {
     result.unwrap(store.close(take db))
 }
 
-fn code_sections(clock: Clock, random: Random) waits {
+fn code_sections(clock: Clock, random: Random) {
     let shape = vector.Shape(dims: 512, clusters: 32, steps: 1099511627776u64)
     let (
         take opened,
@@ -1109,7 +1109,7 @@ fn code_sections(clock: Clock, random: Random) waits {
 /// Reading codes from the wrong section can lose exact matches.
 /// oracle: the form A exhaustive scan, brute-force model scores, and hand-chosen exact ties across section boundaries.
 @test
-fn ivf_recall(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn ivf_recall(clock: Clock, random: Random) -> Result[(), ()] {
     ordered_import(clock, random)
     code_sections(clock, random)
     let metrics: Inline[vector.Metric, 2] = [L2, Dot]
@@ -1176,7 +1176,7 @@ fn ivf_recall(clock: Clock, random: Random) -> Result[(), ()] waits {
 }
 
 // The table id of the published table `name`.
-fn table_id(db: store.Db, name: String) -> u32 waits {
+fn table_id(db: store.Db, name: String) -> u32 {
     for entry in result
         .unwrap(store.catalog_entries(result.unwrap(store.reader(db)), store.snapshot(db))) {
         if entry.name == name && entry.rows != 0 {
@@ -1196,7 +1196,7 @@ fn probed_look(
     scan: u32,
     q: List[i8],
     probes: u32,
-) -> (List[vector.Hit[u64]], List[vector.Hit[u64]], u64) waits {
+) -> (List[vector.Hit[u64]], List[vector.Hit[u64]], u64) {
     let read_handle = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -1255,7 +1255,7 @@ fn fold_rows(
     mut model: Model,
     first: u64,
     count: u64,
-) waits {
+) {
     let mut steps: List[Step] = list.new()
     for r in first .. first + count {
         let c = near_centre(r % IVF_CENTRES, 0xb0d9u64 + r)
@@ -1274,7 +1274,7 @@ fn fold_rows(
 /// distinct (generation, cluster) prefix of a scan-table read), and form A's
 /// exhaustive scan for recall@10.
 @test
-fn ivf_global_budget(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn ivf_global_budget(clock: Clock, random: Random) -> Result[(), ()] {
     let (
         take opened,
         points,
@@ -1353,7 +1353,7 @@ const DRIFT_CENTRES: u64 = 8
 /// oracle: the target fill (rows over shape.clusters) bounds every
 /// cluster's fill at twice it, and form A's exhaustive scan gives recall@10.
 @test
-fn ivf_drift(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn ivf_drift(clock: Clock, random: Random) -> Result[(), ()] {
     let (
         take opened,
         points,
@@ -1422,7 +1422,7 @@ fn ivf_drift(clock: Clock, random: Random) -> Result[(), ()] waits {
 
 // The lineages stored are those live generations name, each with one rotated
 // centroid per cluster.
-fn check_lineages(db: store.Db, far: Far) waits {
+fn check_lineages(db: store.Db, far: Far) {
     let (stored, turned, named) = result.unwrap(vector.ivf_lineage_audit(db, far))
     if list.len(stored) != list.len(named) {
         fail("lineage law: the stored lineages are not the ones live generations name")
@@ -1449,7 +1449,7 @@ fn check_lineages(db: store.Db, far: Far) waits {
 /// the gens table; each stored lineage holds one rotated centroid per
 /// cluster.
 @test
-fn ivf_lineage_release(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn ivf_lineage_release(clock: Clock, random: Random) -> Result[(), ()] {
     let (
         take opened,
         points,
@@ -1561,7 +1561,7 @@ fn both_run(
     q: List[i8],
     k: u64,
     filter: vector.Filter,
-) -> (Both, Both) waits {
+) -> (Both, Both) {
     let ran = result
         .unwrap(store.run(
         mut db,
@@ -1603,7 +1603,7 @@ fn both_look(
     q: List[i8],
     k: u64,
     filter: vector.Filter,
-) -> (Both, Both) waits {
+) -> (Both, Both) {
     let read_handle = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -1690,7 +1690,7 @@ fn law_case(take answers: (Both, Both), bits: std.bitset.BitSet, k: u64) -> bool
 // Every query of one store state through a look, for the selective filter
 // and for one that allows nothing, at k 4 and 10. Returns how many cases
 // had a row outside the filter in the unfiltered top k.
-fn pf_state(db: store.Db, near: Near, far: Far) -> u64 waits {
+fn pf_state(db: store.Db, near: Near, far: Far) -> u64 {
     let mut outside = 0u64
     let ks: Inline[u64, 2] = [4, 10]
     for i in 0u64 .. 4 {
@@ -1720,7 +1720,7 @@ fn probe_look(
     far: Far,
     q: List[i8],
     filter: vector.Filter,
-) -> (List[vector.Hit[u64]], List[vector.Hit[u64]]) waits {
+) -> (List[vector.Hit[u64]], List[vector.Hit[u64]]) {
     let read_handle = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -1744,7 +1744,7 @@ fn probe_look(
 }
 
 // How many Store reads form B makes for a filter with no bit set.
-fn empty_filter_reads(db: store.Db, far: Far, q: List[i8]) -> u64 waits {
+fn empty_filter_reads(db: store.Db, far: Far, q: List[i8]) -> u64 {
     let read_handle = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -1847,7 +1847,7 @@ fn selective_probes(
     far: Far,
     mut found: List[u64],
     mut wanted: List[u64],
-) waits {
+) {
     let divisors: Inline[u64, 4] = [4, 10, 100, 1000]
     for i in 0u64 .. 4 {
         let q = far_query(i)
@@ -1883,7 +1883,7 @@ fn selective_probes(
 /// oracle: the unfiltered model top-k list with the rows outside the filter
 /// removed; form A's exhaustive filtered list for the two-probe cases.
 @test
-fn prefilter(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn prefilter(clock: Clock, random: Random) -> Result[(), ()] {
     let metrics: Inline[vector.Metric, 2] = [L2, Dot]
     let mut outside = 0u64
     let mut found: List[u64] = list.new()

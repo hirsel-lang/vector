@@ -78,8 +78,8 @@ pub opaque type Ivf[K, V]: shareable + send {
     tables: IvfTables,
     source: store.Table[K, V],
     decl: store.ProjectionDecl,
-    extract: StaticFn[fn(K, V) -> Result[List[i8], Capacity]],
-    ordinal: StaticFn[fn(K) -> u64],
+    extract: StaticFn[fn(K, V) -> Result[List[i8], Capacity] nowait],
+    ordinal: StaticFn[fn(K) -> u64 nowait],
     metric: Metric,
     dims: u64,
     padded: u64,
@@ -119,8 +119,8 @@ pub fn declare_ivf[K, V](
     source: store.Table[K, V],
     name: String,
     metric: Metric,
-    extract: StaticFn[fn(K, V) -> Result[List[i8], Capacity]],
-    ordinal: StaticFn[fn(K) -> u64],
+    extract: StaticFn[fn(K, V) -> Result[List[i8], Capacity] nowait],
+    ordinal: StaticFn[fn(K) -> u64 nowait],
     shape: Shape,
 ) -> Result[Ivf[K, V], Error] {
     if shape.dims == 0 || padded_dims(shape.dims) > MAX_PADDED || shape.clusters == 0 {

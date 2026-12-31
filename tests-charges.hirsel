@@ -49,7 +49,7 @@ fn charged(
     k: u64,
     limit: u64,
     copying: bool,
-) -> Result[Found, OutOfTime] waits {
+) -> Result[Found, OutOfTime] {
     let read_handle = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -216,7 +216,7 @@ fn no_more_steps(
     metric: vector.Metric,
     q: List[i8],
     k: u64,
-) -> Found waits {
+) -> Found {
     let mut high = 1u64
     while let Error(_) = charged(db, near, metric, q, k, high, true) {
         high *= 2
@@ -255,7 +255,7 @@ fn hit_count(take found: Found) -> u64 {
 /// limit sees OutOfTime in place of its answer or NotReady (the 4d83d1e2 scan).
 /// oracle: the c1595a59 query loop over `next_entry`, run on the same rows at its least step limit.
 @test
-fn exact_charges(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn exact_charges(clock: Clock, random: Random) -> Result[(), ()] {
     let (take opened, points, near) = open_points(clock, random, L2)
     let mut db = take opened
     let q = four(3, -1, 0, 7)
@@ -330,7 +330,7 @@ fn refine_look(
     q: List[i8],
     k: u64,
     filter: vector.Filter,
-) -> (List[vector.Hit[u64]], List[vector.Hit[u64]], u64) waits {
+) -> (List[vector.Hit[u64]], List[vector.Hit[u64]], u64) {
     let read_handle = result.unwrap(store.reader(db))
     let looked = result
         .unwrap(store.look(
@@ -368,7 +368,7 @@ fn refine_look(
 /// one key), so the only section a query may read is the one holding that
 /// key's slot; hits are form A's exhaustive filtered scan.
 @test
-fn ivf_refine_reads(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn ivf_refine_reads(clock: Clock, random: Random) -> Result[(), ()] {
     let shape = vector.Shape(dims: REFINE_DIMS, clusters: 1, steps: 1099511627776u64)
     let (
         take opened,

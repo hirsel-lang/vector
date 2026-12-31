@@ -3,7 +3,7 @@
 /// bug: an IVF query over a Memory source refuses, or cannot read, the Cold image pin its projector holds after demotion.
 /// oracle: the changed key 10 is the query itself, so its score is the unique best (distance 0), and the hits equal the same query on a Memory twin.
 @test
-fn ivf_demoted_source(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn ivf_demoted_source(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] {
     let mut name = string.with_capacity(64)
     string.push(mut name, "ivf-demoted-")
     let directory = result.unwrap(host.mkdtemp(d, mut name))
@@ -57,7 +57,7 @@ fn ivf_demoted_source(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Res
 }
 
 @test
-fn ivf_merge_page(clock: Clock, random: Random) -> Result[(), store.Error] waits {
+fn ivf_merge_page(clock: Clock, random: Random) -> Result[(), store.Error] {
     let shape = vector.Shape(dims: 1, clusters: 1, steps: 100000)
     let (
         take opened,
@@ -91,7 +91,7 @@ fn put_centred(
     first: u64,
     count: u64,
     seed: u64,
-) waits {
+) {
     let mut steps: List[Step] = list.new()
     for key in first .. first + count {
         let c = near_centre(key % IVF_CENTRES, seed + key)
@@ -117,7 +117,7 @@ fn code_open(
     turned: bool,
     first: u64,
     whole: bool,
-) -> u64 waits {
+) -> u64 {
     let started = settle(mut db, far)
     let _ = far_state(mut db, points, near, far, L2, seen_by(rows, turned), whole)
     put_centred(mut db, points, far, mut rows, first, 512, 7000 + first)
@@ -150,7 +150,7 @@ fn seen_by(rows: Model, turned: bool) -> Model {
 /// oracle: brute-force scores of the rows under the function in force, and
 /// form A's list; after the rebuild, recall@10 at four of sixteen clusters.
 @test
-fn ivf_code_change(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] waits {
+fn ivf_code_change(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Result[(), ()] {
     let mut name = string.with_capacity(64)
     string.push(mut name, "ivf-code-")
     let directory = result.unwrap(host.mkdtemp(d, mut name))
@@ -275,7 +275,7 @@ fn part_of(part: Part, value: List[i8]) -> List[i8] {
     }
 }
 
-fn bind_setup(mut db: store.Db, setup: Setup) -> Bound waits {
+fn bind_setup(mut db: store.Db, setup: Setup) -> Bound {
     let (extract, dims) = match setup.part {
         Whole => (code.describe(row_code), 32u64),
         Backward => (code.describe(backward_code), 32u64),
@@ -296,7 +296,7 @@ fn bind_setup(mut db: store.Db, setup: Setup) -> Bound waits {
 // it, and a query that reads all clusters, or with `few` four, returns
 // distinct present rows at their exact scores, in rank order, and loses at
 // most one hit in twenty.
-fn check_setup(db: store.Db, bound: Bound, rows: Model, few: bool, what: String) waits {
+fn check_setup(db: store.Db, bound: Bound, rows: Model, few: bool, what: String) {
     let mut seen: Model = list.new()
     for row in rows {
         list.push(
@@ -354,7 +354,7 @@ fn check_setup(db: store.Db, bound: Bound, rows: Model, few: bool, what: String)
     }
 }
 
-fn play(clock: Clock, random: Random, name: String, moves: List[Move]) waits {
+fn play(clock: Clock, random: Random, name: String, moves: List[Move]) {
     let mut db = result
         .unwrap(store.memory(
         clock,
@@ -427,7 +427,7 @@ fn play(clock: Clock, random: Random, name: String, moves: List[Move]) waits {
 }
 
 // Runs quanta until form B has finished a fold, or with `merge` a merge.
-fn tend_until(mut db: store.Db, merge: bool, what: String) waits {
+fn tend_until(mut db: store.Db, merge: bool, what: String) {
     for _ in 0u64 .. 256 {
         let limits = store.Limits(rows: 4096, byte_limit: 16777216, postings: 4096)
         let Ok(debt) = store.tend(mut db, limits) else {
@@ -503,7 +503,7 @@ fn walk(seed: u64) -> List[Move] {
 /// oracle: brute-force ranking of the rows as the declaration sees them; rows
 /// lie evenly around 16 centres, so 16 fitted clusters hold even shares.
 @test
-fn ivf_setups(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn ivf_setups(clock: Clock, random: Random) -> Result[(), ()] {
     let whole = Setup(part: Whole, metric: L2)
     let dot = Setup(part: Whole, metric: Dot)
     play(clock, random, "metric", [Rows(0, 1024), Settle, Bind(dot), Rebuild, Settle, Few])
@@ -553,7 +553,7 @@ fn ivf_setups(clock: Clock, random: Random) -> Result[(), ()] waits {
 /// leaves centroids of another width behind.
 /// oracle: as ivf_setups.
 @test
-fn ivf_setup_walks(clock: Clock, random: Random) -> Result[(), ()] waits {
+fn ivf_setup_walks(clock: Clock, random: Random) -> Result[(), ()] {
     for seed in 1u64 .. 17 {
         play(clock, random, "walk \(seed)", walk(seed))
     }

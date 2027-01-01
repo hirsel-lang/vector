@@ -127,6 +127,35 @@ fn model_score(metric: vector.Metric, q: List[i8], c: List[i8]) -> i64 {
     }
 }
 
+fn check_score_width(n: u64) {
+    let mut a: List[i8] = list.with_capacity(n)
+    let mut b: List[i8] = list.with_capacity(n)
+    for i in 0u64 .. n {
+        list.push(mut a, int.truncate((i >> 8) & 255))
+        list.push(mut b, int.truncate(i & 255))
+    }
+    for metric in [vector.Dot, vector.L2] {
+        assert(vector.score(metric, a, b) == model_score(metric, a, b))
+        assert(vector.score(metric, b, a) == model_score(metric, b, a))
+    }
+    let lo = list.filled(n, -128i8)
+    let hi = list.filled(n, 127i8)
+    let length: i64 = int.truncate(n)
+    assert(vector.score(vector.Dot, lo, lo) == length * 16384)
+    assert(vector.score(vector.Dot, lo, hi) == length * -16256)
+    assert(vector.score(vector.L2, lo, hi) == length * -65025)
+}
+
+@test
+fn exact_scores_match_every_signed_byte_pair_and_packet_tail() {
+    for n in 0u64 .. 96u64 {
+        check_score_width(n)
+    }
+    for n in [383u64, 384u64, 385u64, 65536u64, 262143u64, 262144u64, 262145u64] {
+        check_score_width(n)
+    }
+}
+
 fn model_ranking(
     metric: vector.Metric,
     model: List[Option[List[i8]]],

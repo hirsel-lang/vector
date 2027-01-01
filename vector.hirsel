@@ -67,9 +67,46 @@ pub fn entry_index[K, V](v: Vectors[K, V]) -> store.Index[(), K, V, List[i8]] {
 // The exact score of one code against the query; a larger score is nearer.
 // Dot is the inner product and L2 the negated squared Euclidean distance.
 // Both vectors have the same length, which the caller checks.
+// The worst L2 lane adds four squares per packet. At most 8192 packets
+// give 4 * 65025 * 8192 = 2130739200, below the signed 32-bit limit.
 pub fn score(metric: Metric, q: List[i8], code: List[i8]) -> i64 {
+    let n = list.len(q)
     let mut total = 0i64
-    for i in 0u64 .. list.len(q) {
+    let mut at = 0u64
+    if n == list.len(code) && n <= 262144 && n >= 32 {
+        let mut sums: Simd[i32, 8] = simd.splat(0)
+        let end = n - n % 32
+        while at < end {
+            let a: Simd[i16, 16] = simd.cast((list.lanes(q, at) : Simd[i8, 32]))
+            let b: Simd[i16, 16] = simd.cast((list.lanes(code, at) : Simd[i8, 32]))
+            let ae = (a << 8) >> 8
+            let be = (b << 8) >> 8
+            let ao = a >> 8
+            let bo = b >> 8
+            let terms = match metric {
+                Dot => simd.wrapping_add(simd.madd_i16(ae, be), simd.madd_i16(ao, bo)),
+                L2 => {
+                    let even_delta = simd.wrapping_sub(ae, be)
+                    let odd_delta = simd.wrapping_sub(ao, bo)
+                    simd.wrapping_add(
+                        simd.madd_i16(even_delta, even_delta),
+                        simd.madd_i16(odd_delta, odd_delta),
+                    )
+                },
+            }
+            sums = simd.wrapping_add(sums, terms)
+            at += 32
+        }
+        let mut words: Inline[i32, 8] = [0; 8]
+        inline.set_lanes(mut words, 0, sums)
+        for lane in words {
+            total += int.widen(lane)
+        }
+        if metric == L2 {
+            total = -total
+        }
+    }
+    for i in at .. n {
         let a: i64 = int.widen(q[i])
         let c: i64 = int.widen(code[i])
         match metric {

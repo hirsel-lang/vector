@@ -20,11 +20,7 @@ fn row_ordinal(key: u64) -> u64 {
     key
 }
 
-fn open_points(
-    clock: Clock,
-    random: Random,
-    metric: vector.Metric,
-) -> (store.Db, Points, Near) {
+fn open_points(clock: Clock, random: Random, metric: vector.Metric) -> (store.Db, Points, Near) {
     let mut db = result
         .unwrap(store.memory(
         clock,
@@ -1277,14 +1273,7 @@ fn probed_look(
 
 // Adds `count` rows from key `first` around the centres to the model and
 // the table, then folds them into one generation; no merge may run.
-fn fold_rows(
-    mut db: store.Db,
-    points: Points,
-    far: Far,
-    mut model: Model,
-    first: u64,
-    count: u64,
-) {
+fn fold_rows(mut db: store.Db, points: Points, far: Far, mut model: Model, first: u64, count: u64) {
     let mut steps: List[Step] = list.new()
     for r in first .. first + count {
         let c = near_centre(r % IVF_CENTRES, 0xb0d9u64 + r)

@@ -46,16 +46,16 @@ fn compatible(space: Space, e: Embedding) -> bool {
         (Raw, Raw) => false,
         _ => return false,
     }
-    let mut norm = 0.0f64
     for value in e.values {
         if !std.float.is_finite(value) {
             return false
         }
-        if unit {
-            norm += value * value
-        }
     }
-    !unit || (float.gt(norm, 0.99999) && float.lt(norm, 1.00001))
+    if !unit {
+        return true
+    }
+    let norm = std.float.dot(e.values, e.values)
+    float.gt(norm, 0.99999) && float.lt(norm, 1.00001)
 }
 
 /// Keep the revision check and the write in the same source transaction.
@@ -264,18 +264,16 @@ pub fn query_visible[K, V](
             if !compatible(space, stored.embedding) {
                 return Error(Mismatch)
             }
-            let mut total = 0.0f64
-            for dim in 0u64 .. space.dimensions {
-                let a = q.values[dim]
-                let b = stored.embedding.values[dim]
-                match space.distance {
-                    Dot => {
-                        total += a * b
-                    },
-                    L2 => {
-                        total -= (a - b) * (a - b)
-                    },
-                }
+            let total = match space.distance {
+                Dot => std.float.dot(q.values, stored.embedding.values),
+                L2 => {
+                    let mut sum = 0.0f64
+                    for dim in 0u64 .. space.dimensions {
+                        let d = q.values[dim] - stored.embedding.values[dim]
+                        sum -= d * d
+                    }
+                    sum
+                },
             }
             if !std.float.is_finite(total) {
                 return Error(NonFinite)

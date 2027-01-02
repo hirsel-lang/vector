@@ -21,9 +21,10 @@ jobs:
       seed: bootstrap-de549aea
       seed-sha256: f5fd260944fcc4983cb5f7dc2e37b1dd50940adbcf2d210cf785aa9cec512a1c
       tests: |
-        . --grant Clock --grant Random --grant Tasks --grant Fs
+        . --grant Clock --grant Random --grant Tasks
       required: |
         hirsel.ai/vector@1/tests/exact_charges
+        hirsel.ai/vector@1/tests/exact_scores_match_every_signed_byte_pair_and_packet_tail
         hirsel.ai/vector@1/tests/exact_top_k
         hirsel.ai/vector@1/tests/extremes
         hirsel.ai/vector@1/tests/flat_slab_oracle
@@ -57,4 +58,4 @@ jobs:
         hirsel.ai/vector@1/vector/packet_scores_match_scalar_at_the_floor
         hirsel.ai/vector@1/vector/rerank_floor_matches_sorted_scores
         hirsel.ai/vector@1/vector/rotation_matches_every_scalar_coordinate
-      floors: '{". --grant Clock --grant Random --grant Tasks --grant Fs": 34}'
+      floors: '{". --grant Clock --grant Random --grant Tasks": 35}'

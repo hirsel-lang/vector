@@ -210,6 +210,7 @@ fn visible_embeddings(d: Dir, clock: Clock, random: Random, tasks: Tasks) -> Res
                 fail("late write accepted after reopen")
             }
             check_visible_ranking(tx, t)
+            check_edge_floats(mut tx, t)?
             for i in 0u64 .. 6 {
                 let mut q = example_embedding(1.0)
                 match i {
@@ -351,4 +352,172 @@ fn check_visible_ranking(tx: store.Tx, t: Sources) {
             fail("a full heap suppressed an incompatible embedding")
         }
     }
+}
+
+fn check_edge_floats(mut tx: store.Tx, t: Sources) -> Result[(), store.Error] {
+    let nan = float.from_bits64(0x7ff8000000000000u64)
+    let pos_inf = float.from_bits64(0x7ff0000000000000u64)
+    let neg_inf = float.from_bits64(0xfff0000000000000u64)
+    let neg_zero = float.from_bits64(0x8000000000000000u64)
+
+    // Non-finite inputs are rejected on install and on query.
+    for bad in [nan, pos_inf, neg_inf] {
+        let Invalid = deliver(mut tx, t, 2, bad)? else {
+            fail("non-finite embedding installed")
+        }
+        let Error(Mismatch) = visible(tx, t, example_embedding(bad)) else {
+            fail("non-finite query ranked")
+        }
+    }
+
+    // Stored non-finite rows are rejected by query_visible.
+    store.put(
+        mut tx,
+        t,
+        9001,
+        Source(
+            revision: 1,
+            stored: Some(vector.Stored(source_revision: 1, embedding: example_embedding(nan))),
+        ),
+    )?
+    let Error(
+        Mismatch,
+    ) = vector.query_visible(
+        tx,
+        t,
+        [9001u64],
+        example_space(),
+        example_embedding(1.0),
+        1,
+        scoped fn(_key: u64, row: Source) -> (u64, Option[vector.Stored]) {
+            (row.revision, clone(row.stored))
+        },
+    ) else {
+        fail("stored NaN row ranked")
+    }
+
+    // Finite embeddings whose Dot or L2 score overflows f64 return NonFinite.
+    store.put(
+        mut tx,
+        t,
+        9002,
+        Source(
+            revision: 1,
+            stored: Some(vector.Stored(source_revision: 1, embedding: example_embedding(2.0))),
+        ),
+    )?
+    let Error(
+        NonFinite,
+    ) = vector.query_visible(
+        tx,
+        t,
+        [9002u64],
+        example_space(),
+        example_embedding(1.0e308),
+        1,
+        scoped fn(_key: u64, row: Source) -> (u64, Option[vector.Stored]) {
+            (row.revision, clone(row.stored))
+        },
+    ) else {
+        fail("overflowing dot product did not return NonFinite")
+    }
+
+    let mut l2_space = example_space()
+    l2_space.distance = L2
+    let mut l2_stored = example_embedding(-1.0e200)
+    l2_stored.space = clone(l2_space)
+    let mut l2_query = example_embedding(1.0e200)
+    l2_query.space = clone(l2_space)
+    store.put(
+        mut tx,
+        t,
+        9003,
+        Source(
+            revision: 1,
+            stored: Some(vector.Stored(source_revision: 1, embedding: take l2_stored)),
+        ),
+    )?
+    let Error(
+        NonFinite,
+    ) = vector.query_visible(
+        tx,
+        t,
+        [9003u64],
+        l2_space,
+        l2_query,
+        1,
+        scoped fn(_key: u64, row: Source) -> (u64, Option[vector.Stored]) {
+            (row.revision, clone(row.stored))
+        },
+    ) else {
+        fail("overflowing L2 distance did not return NonFinite")
+    }
+
+    // -0.0 installs cleanly and ties with +0.0 by key order for both Dot and L2.
+    store.put(mut tx, t, 9004, Source(revision: 1, stored: None))?
+    store.put(mut tx, t, 9005, Source(revision: 1, stored: None))?
+    for distance in [vector.Dot, vector.L2] {
+        let mut space = example_space()
+        space.distance = distance
+        let mut neg_emb = example_embedding(neg_zero)
+        neg_emb.space = clone(space)
+        let mut pos_emb = example_embedding(0.0)
+        pos_emb.space = clone(space)
+        let Installed = vector.install(
+            mut tx,
+            t,
+            9004,
+            space,
+            vector.Stored(source_revision: 1, embedding: clone(neg_emb)),
+            scoped fn(row: Source) -> u64 {
+                row.revision
+            },
+            scoped fn(take row: Source, stored: vector.Stored) -> Source {
+                Source(revision: row.revision, stored: Some(clone(stored)))
+            },
+        )? else {
+            fail("-0.0 embedding refused on install")
+        }
+        let Installed = vector.install(
+            mut tx,
+            t,
+            9005,
+            space,
+            vector.Stored(source_revision: 1, embedding: clone(pos_emb)),
+            scoped fn(row: Source) -> u64 {
+                row.revision
+            },
+            scoped fn(take row: Source, stored: vector.Stored) -> Source {
+                Source(revision: row.revision, stored: Some(clone(stored)))
+            },
+        )? else {
+            fail("+0.0 embedding refused on install")
+        }
+        let Ok(
+            hits,
+        ) = vector.query_visible(
+            tx,
+            t,
+            [9005u64, 9004u64],
+            space,
+            neg_emb,
+            2,
+            scoped fn(_key: u64, row: Source) -> (u64, Option[vector.Stored]) {
+                (row.revision, clone(row.stored))
+            },
+        ) else {
+            fail("-0.0 visible query failed")
+        }
+        if list.len(hits) != 2
+            || hits[0].key != 9004
+            || hits[1].key != 9005
+            || !float.eq(hits[0].score, 0.0)
+            || !float.eq(hits[1].score, 0.0) {
+            fail("-0.0 and +0.0 did not tie in key order")
+        }
+    }
+    for key in [9001u64, 9002u64, 9003u64, 9004u64, 9005u64] {
+        let _ = store.delete(mut tx, t, key)?
+    }
+    Ok(())
 }
